@@ -13,7 +13,6 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks.actors import StochasticActorNetwork
 from omnirl.networks.critics import QuantileCriticNetwork
-from omnirl.utils.seed import set_global_seed
 
 
 @ray.remote
@@ -69,11 +68,7 @@ class Learner(BaseLearner):
         master_addr: str = "127.0.0.1",
         master_port: int = 29500,
     ):
-        super().__init__()
-
-        # Initialize random seed
-        if seed is not None:
-            set_global_seed(seed)
+        super().__init__(seed=seed)
 
         # Create checkpoint directory
         self.ckpt_dir = ckpt_dir

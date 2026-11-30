@@ -3,16 +3,22 @@ from abc import ABC, abstractmethod
 import torch
 import torch.distributed as torch_dist
 
+from omnirl.utils.seed import set_global_seed
+
 
 class BaseLearner(ABC):
     """Shared learner interface used by the training runner."""
 
     version: int
 
-    def __init__(self):
+    def __init__(self, seed: int | None = None):
         # Limit PyTorch CPU threads
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
+
+        # Initialize random seed
+        if seed is not None:
+            set_global_seed(seed)
 
     @staticmethod
     def _state_dict(model):
