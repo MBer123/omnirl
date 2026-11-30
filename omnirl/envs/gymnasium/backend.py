@@ -18,7 +18,26 @@ class EnvAdapter(BaseEnv):
     """
 
     def __init__(self, env_id: str, render_mode: str | None = None, **kwargs: Any):
-        super().__init__(gym.make(env_id, render_mode=render_mode, **kwargs))
+        env = gym.make(env_id, render_mode=render_mode, **kwargs)
+
+        # Support Discrete and Tuple observations used by FrozenLake and Blackjack
+        if isinstance(env.observation_space, (spaces.Discrete, spaces.Tuple)):
+            env = gym.wrappers.FlattenObservation(env)
+
+        # Support discrete actions stored in an integer Box
+        def to_box_action(index):
+            return np.asarray([low + int(index)], dtype=space.dtype)
+
+        space = env.action_space
+        is_box = isinstance(space, spaces.Box)
+        is_integer = np.issubdtype(space.dtype, np.integer)
+        is_integer_box = is_box and is_integer
+        if is_integer_box and space.shape == (1,) and space.is_bounded():
+            low, high = space.low.item(), space.high.item()
+            discrete_space = spaces.Discrete(high - low + 1)
+            env = gym.wrappers.TransformAction(env, to_box_action, discrete_space)
+
+        super().__init__(env)
 
 
 class EnvProvider(BaseEnvProvider):

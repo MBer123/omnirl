@@ -1,14 +1,11 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import gymnasium as gym
 import numpy as np
 
-from omnirl.envs.gymnasium import (
-    CollectionLoop,
-    EnvAdapter,
-    EnvProvider,
-    EvaluationLoop,
-)
+from omnirl.envs.gymnasium import CollectionLoop, EvaluationLoop
+from omnirl.envs.gymnasium import EnvAdapter, EnvProvider
 
 
 class GymnasiumEnvironmentTest(unittest.TestCase):
@@ -108,10 +105,8 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         actions.fill(8)
         second = collection.run(policy, 2)
         frame.fill(77)
-        for rollout, states, next_states in (
-            (first, [40, 1], [1, 2]),
-            (second, [40, 3], [3, 4]),
-        ):
+        cases = [(first, [40, 1], [1, 2]), (second, [40, 3], [3, 4])]
+        for rollout, states, next_states in cases:
             for field, expected in (("states", states), ("next_states", next_states)):
                 values = np.asarray(expected, dtype=np.uint8).reshape(1, 2, 1, 1, 1)
                 values = np.broadcast_to(values, (1, 2, 2, 3, 1))
@@ -123,7 +118,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         np.testing.assert_array_equal(first["extra_data"]["scores"], [[0, 0]])
 
     def test_collection_disables_rendering(self):
-        raw_env = Mock()
+        raw_env = Mock(action_space=gym.spaces.Discrete(2))
         config = {"id": "Example-v0", "render_mode": "human"}
         make_target = "omnirl.envs.gymnasium.backend.gym.make"
 
@@ -135,7 +130,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         self.assertIs(env.env, raw_env)
 
     def test_evaluation_preserves_rendering(self):
-        raw_env = Mock()
+        raw_env = Mock(action_space=gym.spaces.Discrete(2))
         config = {"id": "Example-v0", "render_mode": "human"}
         make_target = "omnirl.envs.gymnasium.backend.gym.make"
 
@@ -147,7 +142,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         self.assertIs(env.env, raw_env)
 
     def test_specification_disables_rendering(self):
-        raw_env = Mock()
+        raw_env = Mock(action_space=gym.spaces.Discrete(2))
         config = {"id": "Example-v0", "render_mode": "human"}
         make_target = "omnirl.envs.gymnasium.backend.gym.make"
 
@@ -160,12 +155,53 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
 
     def test_provider_forwards_environment_options(self):
         config = {"id": "Example-v0", "render_mode": "human", "max_episode_steps": 7}
-        with patch("omnirl.envs.gymnasium.backend.gym.make") as make:
+        raw_env = Mock(action_space=gym.spaces.Discrete(2))
+        make_target = "omnirl.envs.gymnasium.backend.gym.make"
+        with patch(make_target, return_value=raw_env) as make:
             EnvProvider.build(config, role="collection")
         expected_options = {"render_mode": None, "max_episode_steps": 7}
         make.assert_called_once_with("Example-v0", **expected_options)
         self.assertEqual(config["render_mode"], "human")
         self.assertEqual(config["max_episode_steps"], 7)
+
+    def test_toy_text_observations_match_spec_on_reset_and_step(self):
+        for env_id, state_dim in (("FrozenLake-v1", 16), ("Blackjack-v1", 45)):
+            with self.subTest(env_id=env_id):
+                config = {"id": env_id}
+                spec = EnvProvider.get_spec(config)
+                self.assertEqual(spec["env_spec"]["state_dim"], state_dim)
+
+                raw_env = gym.make(env_id)
+                env = EnvProvider.build(config)
+                self.addCleanup(raw_env.close)
+                self.addCleanup(env.close)
+                reset_pair = env.reset(seed=7)[0], raw_env.reset(seed=7)[0]
+                step_pair = env.step(0)[0], raw_env.step(0)[0]
+                expected_dtype = spec["state_spec"]["state_dtype"]
+                for observation, raw in (reset_pair, step_pair):
+                    expected = gym.spaces.flatten(raw_env.observation_space, raw)
+                    np.testing.assert_array_equal(observation, expected)
+                    self.assertEqual(observation.dtype, expected_dtype)
+
+    def test_integer_box_actions_preserve_bounds_shape_and_dtype(self):
+        raw_env = gym.Env()
+        raw_env.observation_space = gym.spaces.Box(-1, 1, (2,), np.float32)
+        raw_env.action_space = gym.spaces.Box(-1, 2, (1,), np.int32)
+        config = {"id": "Example-v0"}
+        with patch("omnirl.envs.gymnasium.backend.gym.make", return_value=raw_env):
+            spec = EnvProvider.get_spec(config)
+            env = EnvProvider.build(config)
+        self.addCleanup(env.close)
+        self.assertFalse(spec["env_spec"]["is_continuous"])
+        self.assertEqual(spec["env_spec"]["action_dim"], 4)
+
+        with patch.object(raw_env, "step") as step:
+            for index in range(4):
+                env.step(np.int64(index))
+                action = step.call_args.args[0]
+                self.assertTrue(raw_env.action_space.contains(action))
+                expected = np.array([index - 1], dtype=np.int32)
+                np.testing.assert_array_equal(action, expected, strict=True)
 
     def test_spec_uses_provider_and_closes_environment(self):
         class CustomProvider(EnvProvider):
@@ -245,8 +281,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                 self.assertEqual(second, expected_second)
                 self.assertEqual(env.reset.call_count, 4)
                 self.assertEqual(policy.choose_action.call_count, 4)
-                expected_render_count = 4 if render_mode == "human" else 0
-                self.assertEqual(env.render.call_count, expected_render_count)
+                env.render.assert_not_called()
 
     def test_evaluation_batches_equal_episodes_per_env(self):
         cases = [(2, 10, [2, 3, 2, 3, 3, 3]), (1, None, [2, 3, 3])]
@@ -260,17 +295,14 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                         env.reset.return_value = (observation, {})
                         steps = []
                         length = 3 if i == 0 else 1
+                        reward = float(i + 1)
                         for _ in range(num_episodes):
                             for step in range(1, length + 1):
                                 done = step == length
-                                next_observation = np.array([i, step], dtype=np.float32)
-                                transition = (
-                                    next_observation,
-                                    float(i + 1),
-                                    done and i % 2 == 0,
-                                    done and i % 2 == 1,
-                                    {},
-                                )
+                                obs = np.array([i, step], dtype=np.float32)
+                                terminated = done and i % 2 == 0
+                                truncated = done and i % 2 == 1
+                                transition = (obs, reward, terminated, truncated, {})
                                 steps.append(transition)
                         env.step.side_effect = steps
                         envs.append(env)
@@ -310,7 +342,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                         self.assertEqual(reset_kwargs, {"seed": expected_seed})
                         self.assertEqual(env.reset.call_count, num_episodes + 1)
                         self.assertEqual(env.step.call_count, expected_steps)
-                        self.assertEqual(env.render.call_count, env.step.call_count)
+                        env.render.assert_not_called()
                         expected_action = np.array([i, -i]) if is_continuous else i
                         for call in env.step.call_args_list:
                             np.testing.assert_array_equal(call.args[0], expected_action)
