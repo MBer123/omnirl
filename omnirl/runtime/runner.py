@@ -363,11 +363,12 @@ class Runner:
         """Request batches and submit one learner update without waiting for it."""
         batch_refs = []
         num_buffers = len(self.memories)
-        world_size = len(self.learners) // num_buffers
-        for i in range(len(self.learners)):
-            memory = self.memories[i % num_buffers]
-            rank = i // num_buffers
-            batch_refs.append(memory.get_batch.remote(rank, world_size))
+        num_learners = len(self.learners)
+        for i in range(num_learners):
+            local_rank, buffer_index = divmod(i, num_buffers)
+            memory = self.memories[buffer_index]
+            local_world_size = len(range(buffer_index, num_learners, num_buffers))
+            batch_refs.append(memory.get_batch.remote(local_rank, local_world_size))
 
         lb_zip = zip(self.learners, batch_refs)
         learn_list = [learner.learn.remote(batch_ref) for learner, batch_ref in lb_zip]
