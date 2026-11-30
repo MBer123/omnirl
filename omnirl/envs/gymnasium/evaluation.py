@@ -50,8 +50,6 @@ class EvaluationLoop(BaseEvaluationLoop):
             actions = policy.choose_action(batch)
             for i, action in zip(active, actions):
                 env = self.envs[i]
-                if env.render_mode == "human":
-                    env.render()
 
                 observation, reward, terminated, truncated, _ = env.step(action)
                 current_returns[i] += float(reward)
