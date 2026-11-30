@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Any
 
 
 class BaseEvaluationLoop(ABC):
@@ -7,7 +8,7 @@ class BaseEvaluationLoop(ABC):
     default_metrics = {}
 
     @abstractmethod
-    def run(self, policy, num_episodes_per_env: int) -> dict:
+    def run(self, policy: Any, num_episodes_per_env: int) -> dict:
         """Evaluate episodes per environment and return results for aggregation."""
         raise NotImplementedError
 

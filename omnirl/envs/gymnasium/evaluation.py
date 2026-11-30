@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 
 from omnirl.envs.base import BaseEvaluationLoop
@@ -20,7 +23,12 @@ class EvaluationLoop(BaseEvaluationLoop):
         "return_min": 0,
     }
 
-    def __init__(self, env_builder, seed=None, num_envs=1):
+    def __init__(
+        self,
+        env_builder: Callable[[], Any],
+        seed: int | None = None,
+        num_envs: int = 1,
+    ):
         self.envs = [env_builder() for _ in range(num_envs)]
         for i, env in enumerate(self.envs):
             env.reset(seed=None if seed is None else seed + i)

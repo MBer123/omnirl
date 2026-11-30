@@ -1,5 +1,7 @@
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import ray
 import torch
@@ -27,10 +29,10 @@ class Sampler:
 
     def __init__(
         self,
-        policy_cls,
-        collection_cls,
-        env_builder,
-        action_spec,
+        policy_cls: type,
+        collection_cls: type,
+        env_builder: Callable[[], Any],
+        action_spec: dict,
         network_kwargs: dict | None = None,
         policy_kwargs: dict | None = None,
         num_envs_per_sampler: int = 1,

@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 from torch.distributions import Categorical, Normal
 
 from omnirl.networks.actors import DeterministicActorNetwork, StochasticActorNetwork
@@ -17,12 +18,12 @@ class BasePolicy(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def choose_action(self, observations):
+    def choose_action(self, observations: ArrayLike) -> np.ndarray:
         """Return deterministic environment actions for a batch of observations."""
         raise NotImplementedError
 
     @abstractmethod
-    def sample_action(self, observations) -> dict:
+    def sample_action(self, observations: ArrayLike) -> dict:
         """Return action, env_action and extra_data for a batch of observations."""
         raise NotImplementedError
 

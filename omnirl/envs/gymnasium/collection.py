@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 
 from omnirl.envs.base import BaseCollectionLoop
@@ -13,7 +16,12 @@ class CollectionLoop(BaseCollectionLoop):
         num_envs: Number of environments sharing each policy inference batch.
     """
 
-    def __init__(self, env_builder, seed=None, num_envs=1):
+    def __init__(
+        self,
+        env_builder: Callable[[], Any],
+        seed: int | None = None,
+        num_envs: int = 1,
+    ):
         self.envs = [env_builder() for _ in range(num_envs)]
         self.observations = []
         for i, env in enumerate(self.envs):

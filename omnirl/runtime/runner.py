@@ -1,9 +1,10 @@
 import os
+import threading
 import time
 from collections import deque
 from datetime import timedelta
 from functools import partial
-import threading
+from types import ModuleType
 
 import ray
 
@@ -54,10 +55,10 @@ class Runner:
 
     def __init__(
         self,
-        agent,
-        environment,
-        agent_config,
-        env_config,
+        agent: ModuleType,
+        environment: ModuleType,
+        agent_config: dict,
+        env_config: dict,
         ckpt_dir: str = "checkpoints",
         eval_model: str | None = None,
         log_name: str = "log.csv",

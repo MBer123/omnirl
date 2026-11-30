@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Any
 
 
 class BaseEnv(ABC):
@@ -9,7 +10,7 @@ class BaseEnv(ABC):
         env: The underlying environment instance.
     """
 
-    def __init__(self, env):
+    def __init__(self, env: Any):
         self.env = env
 
     @property
@@ -46,7 +47,7 @@ class BaseEnvProvider(ABC):
 
     @staticmethod
     @abstractmethod
-    def build(env_config: dict, role: str | None = None):
+    def build(env_config: dict, role: str | None = None) -> BaseEnv:
         """Build an environment for the requested role."""
         raise NotImplementedError
 

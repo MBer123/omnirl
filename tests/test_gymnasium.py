@@ -3,8 +3,12 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from omnirl.envs.gymnasium import CollectionLoop, EvaluationLoop
-from omnirl.envs.gymnasium import EnvAdapter, EnvProvider
+from omnirl.envs.gymnasium import (
+    CollectionLoop,
+    EnvAdapter,
+    EnvProvider,
+    EvaluationLoop,
+)
 
 
 class GymnasiumEnvironmentTest(unittest.TestCase):

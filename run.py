@@ -1,4 +1,8 @@
+import argparse
+import importlib
 import os
+
+import yaml
 
 # Limit CPU thread usage before training
 THREAD_ENV = {
@@ -11,10 +15,6 @@ THREAD_ENV = {
 }
 
 os.environ.update(THREAD_ENV)
-
-import argparse
-import importlib
-import yaml
 
 from omnirl.runtime.runner import Runner
 

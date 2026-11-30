@@ -10,7 +10,7 @@ class BaseLearner(ABC):
     version: int
 
     @staticmethod
-    def _state_dict(model) -> dict:
+    def _state_dict(model):
         """Return the model state as detached CPU tensors."""
         return {k: v.detach().cpu() for k, v in model.state_dict().items()}
 
@@ -42,7 +42,7 @@ class BaseLearner(ABC):
         """Export policy weights as detached CPU tensors."""
         raise NotImplementedError
 
-    def get_version(self) -> int:
+    def get_version(self):
         """Return the current model version."""
         return self.version
 

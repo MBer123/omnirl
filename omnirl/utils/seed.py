@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 
-def set_global_seed(seed: int):
+def set_global_seed(seed):
     """Ensure reproducibility and consistent results across runs."""
     random.seed(seed)
     np.random.seed(seed)

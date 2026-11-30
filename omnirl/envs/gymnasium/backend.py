@@ -1,3 +1,5 @@
+from typing import Any
+
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
@@ -15,7 +17,7 @@ class EnvAdapter(BaseEnv):
         **kwargs: Additional options passed to gym.make.
     """
 
-    def __init__(self, env_id, render_mode=None, **kwargs):
+    def __init__(self, env_id: str, render_mode: str | None = None, **kwargs: Any):
         super().__init__(gym.make(env_id, render_mode=render_mode, **kwargs))
 
 

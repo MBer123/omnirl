@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 import ray
 import torch
 
@@ -24,10 +27,10 @@ class Evaluator:
 
     def __init__(
         self,
-        policy_cls,
-        evaluation_cls,
-        env_builder,
-        action_spec,
+        policy_cls: type,
+        evaluation_cls: type,
+        env_builder: Callable[[], Any],
+        action_spec: dict,
         network_kwargs: dict | None = None,
         policy_kwargs: dict | None = None,
         num_envs_per_evaluator: int = 1,

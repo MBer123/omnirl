@@ -14,7 +14,7 @@ class ResidualBlock(nn.Module):
         stride: Stride for the first convolution and shortcut projection.
     """
 
-    def __init__(self, in_channels, out_channels, stride=1):
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1):
         super().__init__()
 
         self.conv1 = nn.Conv2d(

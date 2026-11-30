@@ -1,7 +1,7 @@
 """Base classes for environment components."""
 
+from .backend import BaseEnv, BaseEnvProvider
 from .collection import BaseCollectionLoop
 from .evaluation import BaseEvaluationLoop
-from .backend import BaseEnv, BaseEnvProvider
 
 __all__ = ["BaseEnv", "BaseEnvProvider", "BaseCollectionLoop", "BaseEvaluationLoop"]

@@ -25,7 +25,7 @@ class MetricEvaluator:
         num_episodes: Number of episodes represented by the metrics.
     """
 
-    def __init__(self, metrics, num_episodes):
+    def __init__(self, metrics: dict, num_episodes: int):
         self.metrics = metrics
         self.num_episodes = num_episodes
 
