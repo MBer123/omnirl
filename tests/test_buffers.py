@@ -251,6 +251,42 @@ class ReplayBufferTest(unittest.TestCase):
                         self.assertNotIn("indices", batch)
                         self.assertNotIn("generations", batch)
 
+    def test_prioritized_updates_rebuild_deep_ancestor_paths(self):
+        memory = PrioritizedReplayBuffer(
+            state_dim=1,
+            state_dtype=np.float32,
+            action_dim=2,
+            is_continuous=True,
+            max_size=257,
+            alpha=1.0,
+        )
+        memory.add(make_rollout(0, 257))
+        updated_slots = ([12], [13, 14, 15], [0, 128, 256])
+        priorities = np.ones(257, dtype=np.float64)
+        for slots in updated_slots:
+            indices = np.array(slots)
+            errors = 1.0 / (indices + 2).astype(np.float32)
+            learn_info = {
+                "indices": indices,
+                "generations": np.ones(len(slots), dtype=np.int64),
+                "td_errors": errors,
+            }
+            memory.on_learn([learn_info])
+            priorities[indices] = errors + 1e-6
+
+            width = memory.tree_capacity
+            sums = np.zeros(width)
+            minimums = np.full(width, np.inf)
+            sums[:len(priorities)] = priorities
+            minimums[:len(priorities)] = priorities
+            while width > 1:
+                width //= 2
+                sums = sums.reshape(width, 2).sum(axis=1)
+                minimums = minimums.reshape(width, 2).min(axis=1)
+                np.testing.assert_array_equal(memory.sum_tree[width:2 * width], sums)
+                min_level = memory.min_tree[width:2 * width]
+                np.testing.assert_array_equal(min_level, minimums)
+
     def test_prioritized_sampling_probabilities_and_weights(self):
         for alpha in (0.0, 0.6, 1.0):
             for capacity, count in ((1, 1), (5, 3), (5, 5)):

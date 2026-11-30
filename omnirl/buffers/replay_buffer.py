@@ -245,12 +245,20 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self.min_tree[nodes] = scaled_priorities
 
         nodes = np.unique(nodes // 2)
-        while nodes.size and nodes[0] > 0:
+        while nodes.size > 1:
             left = 2 * nodes
             right = left + 1
             self.sum_tree[nodes] = self.sum_tree[left] + self.sum_tree[right]
             self.min_tree[nodes] = np.minimum(self.min_tree[left], self.min_tree[right])
             nodes = np.unique(nodes // 2)
+
+        node = int(nodes[0]) if nodes.size else 0
+        while node:
+            left = 2 * node
+            right = left + 1
+            self.sum_tree[node] = self.sum_tree[left] + self.sum_tree[right]
+            self.min_tree[node] = np.minimum(self.min_tree[left], self.min_tree[right])
+            node //= 2
 
     def add(self, rollout):
         """Store a rollout and initialize priorities for the written slots."""
