@@ -69,9 +69,7 @@ class Learner(BaseLearner):
         master_addr: str = "127.0.0.1",
         master_port: int = 29500,
     ):
-        # Limit PyTorch CPU threads
-        torch.set_num_threads(1)
-        torch.set_num_interop_threads(1)
+        super().__init__()
 
         # Initialize random seed
         if seed is not None:

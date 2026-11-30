@@ -9,6 +9,11 @@ class BaseLearner(ABC):
 
     version: int
 
+    def __init__(self):
+        # Limit PyTorch CPU threads
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+
     @staticmethod
     def _state_dict(model):
         """Return the model state as detached CPU tensors."""
