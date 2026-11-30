@@ -73,9 +73,9 @@ class Learner(BaseLearner):
 
         # Initialize distributed training
         self.rank = rank
-        is_distributed = world_size > 1
+        self.is_distributed = world_size > 1
 
-        if is_distributed and not torch_dist.is_initialized():
+        if self.is_distributed and not torch_dist.is_initialized():
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             torch_dist.init_process_group(
                 backend=backend,
@@ -108,7 +108,7 @@ class Learner(BaseLearner):
         self.q_eval.train()
         self.q_target.eval()
 
-        if is_distributed:
+        if self.is_distributed:
             ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
             self.train_q_eval = DDP(self.q_eval, **ddp_kwargs)
             self.q_target.load_state_dict(self.q_eval.state_dict())
@@ -155,6 +155,7 @@ class Learner(BaseLearner):
         next_states_tensor = next_states_tensor.float()
 
         batch_size = rewards_tensor.shape[0]
+        loss_scale = self._loss_scales(batch_size)[0]
         batch_indices = torch.arange(batch_size, device=self.device)
 
         with torch.no_grad():
@@ -179,7 +180,7 @@ class Learner(BaseLearner):
 
         # Optimize the online network
         self.optimizer.zero_grad()
-        loss.backward()
+        loss.backward(gradient=loss_scale)
         nn.utils.clip_grad_norm_(self.q_eval.parameters(), self.max_grad_norm)
         self.optimizer.step()
 

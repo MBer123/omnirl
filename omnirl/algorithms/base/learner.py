@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
 
+import torch
+import torch.distributed as torch_dist
+
 
 class BaseLearner(ABC):
     """Shared learner interface used by the training runner."""
@@ -10,6 +13,29 @@ class BaseLearner(ABC):
     def _state_dict(model) -> dict:
         """Return the model state as detached CPU tensors."""
         return {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    def _loss_scales(self, batch_size, num_minibatches=1):
+        """Weight each local mean by world_size * local_count / global_count."""
+        sizes = [batch_size]
+        if self.is_distributed:
+            local = torch.tensor([batch_size], device=self.device)
+            world_size = torch_dist.get_world_size()
+            counts = [torch.empty_like(local) for _ in range(world_size)]
+            torch_dist.all_gather(counts, local)
+            sizes = torch.cat(counts).tolist()
+
+        num_minibatches = min(num_minibatches, min(sizes))
+        if min(sizes) == max(sizes):
+            return [None] * num_minibatches
+
+        splits = [divmod(size, num_minibatches) for size in sizes]
+        local_base, local_extra = divmod(batch_size, num_minibatches)
+        scales = []
+        for i in range(num_minibatches):
+            local_count = local_base + (i < local_extra)
+            total_count = sum(base + (i < extra) for base, extra in splits)
+            scales.append(len(sizes) * local_count / total_count)
+        return torch.tensor(scales, device=self.device).unbind()
 
     @abstractmethod
     def get_weights(self) -> dict:

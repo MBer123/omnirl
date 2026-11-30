@@ -81,9 +81,9 @@ class Learner(BaseLearner):
 
         # Initialize distributed training
         self.rank = rank
-        is_distributed = world_size > 1
+        self.is_distributed = world_size > 1
 
-        if is_distributed and not torch_dist.is_initialized():
+        if self.is_distributed and not torch_dist.is_initialized():
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             torch_dist.init_process_group(
                 backend=backend,
@@ -132,7 +132,7 @@ class Learner(BaseLearner):
         self.actor.train()
         self.critic.train()
 
-        if is_distributed:
+        if self.is_distributed:
             ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
             self.train_actor = DDP(self.actor, **ddp_kwargs)
             self.train_critic = DDP(self.critic, **ddp_kwargs)
@@ -190,6 +190,7 @@ class Learner(BaseLearner):
         dones_tensor = dones_tensor.float()
 
         B, T = rewards_tensor.shape
+        loss_scale = self._loss_scales(B * T)[0]
 
         flat_states = states_tensor.view(B * T, *states_tensor.shape[2:])
         flat_next_states = next_states_tensor.view(B * T, *next_states_tensor.shape[2:])
@@ -253,7 +254,7 @@ class Learner(BaseLearner):
 
         self.actor_optimizer.zero_grad()
         self.critic_optimizer.zero_grad()
-        loss.backward()
+        loss.backward(gradient=loss_scale)
         nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
         nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
         self.actor_optimizer.step()

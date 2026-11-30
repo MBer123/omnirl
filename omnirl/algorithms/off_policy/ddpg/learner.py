@@ -72,9 +72,9 @@ class Learner(BaseLearner):
 
         # Initialize distributed training
         self.rank = rank
-        is_distributed = world_size > 1
+        self.is_distributed = world_size > 1
 
-        if is_distributed and not torch_dist.is_initialized():
+        if self.is_distributed and not torch_dist.is_initialized():
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             torch_dist.init_process_group(
                 backend=backend,
@@ -120,7 +120,7 @@ class Learner(BaseLearner):
         self.target_actor.eval()
         self.target_critic.eval()
 
-        if is_distributed:
+        if self.is_distributed:
             ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
             self.train_actor = DDP(self.actor, **ddp_kwargs)
             self.train_critic = DDP(self.critic, **ddp_kwargs)
@@ -158,6 +158,7 @@ class Learner(BaseLearner):
         next_states_tensor = next_states_tensor.float()
 
         batch_size = rewards_tensor.shape[0]
+        loss_scale = self._loss_scales(batch_size)[0]
 
         with torch.no_grad():
             # Compute target values using the target network
@@ -172,7 +173,7 @@ class Learner(BaseLearner):
         # Update critic network
         critic_loss = F.mse_loss(q, target)
         self.critic_optimizer.zero_grad()
-        critic_loss.backward()
+        critic_loss.backward(gradient=loss_scale)
         self.critic_optimizer.step()
 
         # Freeze critic during actor update
@@ -183,7 +184,7 @@ class Learner(BaseLearner):
         new_actions = self.train_actor(states_tensor)
         actor_loss = -torch.mean(self.critic(states_tensor, new_actions))
         self.actor_optimizer.zero_grad()
-        actor_loss.backward()
+        actor_loss.backward(gradient=loss_scale)
         self.actor_optimizer.step()
 
         # Unfreeze critic after actor update

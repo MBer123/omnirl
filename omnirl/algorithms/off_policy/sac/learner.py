@@ -196,6 +196,7 @@ class Learner(BaseLearner):
         next_states_tensor = next_states_tensor.float()
 
         batch_size = rewards_tensor.shape[0]
+        loss_scale = self._loss_scales(batch_size)[0]
 
         with torch.no_grad():
             # Compute next log probabilities
@@ -250,8 +251,8 @@ class Learner(BaseLearner):
         critic_2_loss = F.mse_loss(q2, target)
         self.critic_1_optimizer.zero_grad()
         self.critic_2_optimizer.zero_grad()
-        critic_1_loss.backward()
-        critic_2_loss.backward()
+        critic_1_loss.backward(gradient=loss_scale)
+        critic_2_loss.backward(gradient=loss_scale)
         self.critic_1_optimizer.step()
         self.critic_2_optimizer.step()
 
@@ -294,7 +295,7 @@ class Learner(BaseLearner):
         actor_loss = actor_loss.mean()
 
         self.actor_optimizer.zero_grad()
-        actor_loss.backward()
+        actor_loss.backward(gradient=loss_scale)
         self.actor_optimizer.step()
 
         # Unfreeze critic after actor update
@@ -315,7 +316,7 @@ class Learner(BaseLearner):
         temp_loss = temp_loss.mean()
 
         self.alpha_optimizer.zero_grad()
-        temp_loss.backward()
+        temp_loss.backward(gradient=loss_scale)
         if self.is_distributed:
             torch_dist.all_reduce(self.log_alpha.grad)
             self.log_alpha.grad.div_(torch_dist.get_world_size())

@@ -87,9 +87,9 @@ class Learner(BaseLearner):
 
         # Initialize distributed training
         self.rank = rank
-        is_distributed = world_size > 1
+        self.is_distributed = world_size > 1
 
-        if is_distributed and not torch_dist.is_initialized():
+        if self.is_distributed and not torch_dist.is_initialized():
             backend = "nccl" if self.device.type == "cuda" else "gloo"
             torch_dist.init_process_group(
                 backend=backend,
@@ -141,7 +141,7 @@ class Learner(BaseLearner):
         self.actor.train()
         self.critic.train()
 
-        if is_distributed:
+        if self.is_distributed:
             ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
             self.train_actor = DDP(self.actor, **ddp_kwargs)
             self.train_critic = DDP(self.critic, **ddp_kwargs)
@@ -192,7 +192,7 @@ class Learner(BaseLearner):
         count = log_ratio.new_tensor(log_ratio.numel())
         stats = torch.stack((kl_sum, count))
 
-        if torch_dist.is_initialized():
+        if self.is_distributed:
             torch_dist.all_reduce(stats)
 
         return (stats[0] / stats[1]).item()
@@ -213,6 +213,7 @@ class Learner(BaseLearner):
         dones_tensor = dones_tensor.float()
 
         B, T = rewards_tensor.shape
+        loss_scales = self._loss_scales(B * T, self.num_minibatches)
 
         # Compute GAE
         with torch.no_grad():
@@ -249,7 +250,7 @@ class Learner(BaseLearner):
                     advantages.new_tensor(advantages.numel(), dtype=torch.float64),
                 )
             )
-            if torch_dist.is_initialized():
+            if self.is_distributed:
                 torch_dist.all_reduce(stats)
 
             advantage_sum = stats[0]
@@ -281,7 +282,6 @@ class Learner(BaseLearner):
         flat_returns = returns.reshape(B * T)
 
         N = B * T
-        num_minibatches = min(self.num_minibatches, N)
 
         total_actor_loss = 0.0
         total_critic_loss = 0.0
@@ -293,12 +293,9 @@ class Learner(BaseLearner):
         # PPO mini-batch learning loop
         for _ in range(self.k_epochs):
             indices = torch.randperm(N, device=self.device)
-            minibatch_indices = torch.tensor_split(indices, num_minibatches)
+            minibatch_indices = torch.tensor_split(indices, len(loss_scales))
 
-            for mb_idx in minibatch_indices:
-                if mb_idx.numel() == 0:
-                    continue
-
+            for mb_idx, loss_scale in zip(minibatch_indices, loss_scales):
                 mb_states = flat_states[mb_idx]
                 mb_actions = flat_actions[mb_idx]
                 mb_old_log_probs = flat_old_log_probs[mb_idx]
@@ -330,7 +327,7 @@ class Learner(BaseLearner):
 
                 self.actor_optimizer.zero_grad()
                 self.critic_optimizer.zero_grad()
-                loss.backward()
+                loss.backward(gradient=loss_scale)
                 nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
                 nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
                 self.actor_optimizer.step()
