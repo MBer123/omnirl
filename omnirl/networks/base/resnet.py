@@ -59,6 +59,7 @@ class ResNet(nn.Module):
         stage_channels: Output channels for each residual stage.
         blocks_per_stage: Number of residual blocks in each stage.
         resnet_hidden_dims: Hidden sizes after global average pooling.
+        normalize_images: Divide raw pixel values in [0, 255] by 255.
     """
 
     def __init__(
@@ -68,8 +69,10 @@ class ResNet(nn.Module):
         stage_channels: tuple[int, ...] = (64, 128, 256, 512),
         blocks_per_stage: tuple[int, ...] = (2, 2, 2, 2),
         resnet_hidden_dims: tuple[int, ...] = (512,),
+        normalize_images: bool = False,
     ):
         super().__init__()
+        self.normalize_images = normalize_images
 
         if len(stage_channels) != len(blocks_per_stage):
             raise ValueError(
@@ -117,6 +120,8 @@ class ResNet(nn.Module):
     def forward(self, state):
         """Return projected residual image features."""
         x = state.permute(0, 3, 1, 2).contiguous()
+        if self.normalize_images:
+            x = x / 255.0
         x = self.stem(x)
         x = self.stages(x)
         x = self.pool(F.relu(x)).flatten(1)

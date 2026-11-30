@@ -12,6 +12,7 @@ class CNN(nn.Sequential):
         state_dim: Dimension of the environment state space.
         conv_layers: CNN layer configurations.
         conv_hidden_dims: Hidden sizes of fully-connected layers after CNN trunk.
+        normalize_images: Divide raw pixel values in [0, 255] by 255.
     """
 
     def __init__(
@@ -19,8 +20,10 @@ class CNN(nn.Sequential):
         state_dim: tuple[int, int, int],
         conv_layers: tuple[tuple[int, ...], ...] = ((32, 8, 4, 0),),
         conv_hidden_dims: tuple[int, ...] = (256,),
+        normalize_images: bool = False,
     ):
         super().__init__()
+        self.normalize_images = normalize_images
         H, W, C = state_dim
 
         layers = []
@@ -50,5 +53,7 @@ class CNN(nn.Sequential):
     def forward(self, state):
         """Return flattened CNN features."""
         state = state.permute(0, 3, 1, 2).contiguous()
+        if self.normalize_images:
+            state = state / 255.0
         x = self.layers(state).flatten(1)
         return self.projection(x)
