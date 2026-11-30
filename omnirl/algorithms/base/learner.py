@@ -12,7 +12,12 @@ class BaseLearner(ABC):
 
     version: int
 
-    def __init__(self, seed: int | None = None, ckpt_dir: str = "checkpoints"):
+    def __init__(
+        self,
+        seed: int | None = None,
+        ckpt_dir: str = "checkpoints",
+        device: str = "cpu",
+    ):
         # Limit PyTorch CPU threads
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
@@ -24,6 +29,9 @@ class BaseLearner(ABC):
         # Create checkpoint directory
         self.ckpt_dir = ckpt_dir
         os.makedirs(self.ckpt_dir, exist_ok=True)
+
+        # Initialize device
+        self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
 
     @staticmethod
     def _state_dict(model):
