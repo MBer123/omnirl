@@ -1,3 +1,4 @@
+import os
 from abc import ABC, abstractmethod
 
 import torch
@@ -11,7 +12,7 @@ class BaseLearner(ABC):
 
     version: int
 
-    def __init__(self, seed: int | None = None):
+    def __init__(self, seed: int | None = None, ckpt_dir: str = "checkpoints"):
         # Limit PyTorch CPU threads
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
@@ -19,6 +20,10 @@ class BaseLearner(ABC):
         # Initialize random seed
         if seed is not None:
             set_global_seed(seed)
+
+        # Create checkpoint directory
+        self.ckpt_dir = ckpt_dir
+        os.makedirs(self.ckpt_dir, exist_ok=True)
 
     @staticmethod
     def _state_dict(model):

@@ -68,11 +68,7 @@ class Learner(BaseLearner):
         master_addr: str = "127.0.0.1",
         master_port: int = 29500,
     ):
-        super().__init__(seed=seed)
-
-        # Create checkpoint directory
-        self.ckpt_dir = ckpt_dir
-        os.makedirs(self.ckpt_dir, exist_ok=True)
+        super().__init__(seed=seed, ckpt_dir=ckpt_dir)
 
         # Initialize device
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
