@@ -125,7 +125,7 @@ class Learner(BaseLearner):
         tz = rewards + self.gamma * non_terminal * self.support.unsqueeze(0)
         tz = tz.clamp(self.v_min, self.v_max)
 
-        b = (tz - self.v_min) / self.delta_z
+        b = ((tz - self.v_min) / self.delta_z).clamp(0, self.support.numel() - 1)
         lower = b.floor().long()
         upper = b.ceil().long()
 
