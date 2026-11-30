@@ -80,6 +80,48 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                     np.testing.assert_array_equal(hidden_state, expected_hidden)
                     self.assertEqual(policy.sample_action.call_count, 2)
 
+    def test_collection_preserves_reused_observations_across_resets_and_runs(self):
+        frame = np.zeros((2, 3, 1), dtype=np.uint8)
+        frames = iter(range(1, 5))
+
+        def reset(seed=None):
+            frame.fill(40)
+            return frame, {}
+
+        def step(action):
+            number = next(frames)
+            frame.fill(number)
+            return frame, float(number), number == 4, number == 2, {}
+
+        env = Mock()
+        env.reset.side_effect = reset
+        env.step.side_effect = step
+        actions = np.zeros(1, dtype=np.int32)
+        policy = Mock()
+        policy.sample_action.return_value = {
+            "action": actions,
+            "env_action": actions,
+            "extra_data": {"scores": actions},
+        }
+        collection = CollectionLoop(lambda: env, seed=17)
+        first = collection.run(policy, 2)
+        actions.fill(8)
+        second = collection.run(policy, 2)
+        frame.fill(77)
+        for rollout, states, next_states in (
+            (first, [40, 1], [1, 2]),
+            (second, [40, 3], [3, 4]),
+        ):
+            for field, expected in (("states", states), ("next_states", next_states)):
+                values = np.asarray(expected, dtype=np.uint8).reshape(1, 2, 1, 1, 1)
+                values = np.broadcast_to(values, (1, 2, 2, 3, 1))
+                np.testing.assert_array_equal(rollout[field], values, strict=True)
+        np.testing.assert_array_equal(first["terminals"], [[False, False]])
+        np.testing.assert_array_equal(first["dones"], [[False, True]])
+        np.testing.assert_array_equal(second["terminals"], [[False, True]])
+        np.testing.assert_array_equal(first["action"], [[0, 0]])
+        np.testing.assert_array_equal(first["extra_data"]["scores"], [[0, 0]])
+
     def test_collection_disables_rendering(self):
         raw_env = Mock()
         config = {"id": "Example-v0", "render_mode": "human"}

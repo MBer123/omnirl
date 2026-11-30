@@ -35,7 +35,7 @@ class CollectionLoop(BaseCollectionLoop):
         rollouts = [{**rollout, "extra_data": {}} for rollout in rollouts]
 
         for _ in range(num_steps):
-            observations = np.stack(self.observations)
+            observations = np.asarray(self.observations)
             decision = policy.sample_action(observations)
 
             for i, env in enumerate(self.envs):
@@ -47,7 +47,8 @@ class CollectionLoop(BaseCollectionLoop):
                 rollout["states"].append(observations[i])
                 rollout["action"].append(np.array(decision["action"][i], copy=True))
                 rollout["rewards"].append(reward)
-                rollout["next_states"].append(np.array(next_observation, copy=True))
+                next_state = np.array(next_observation, copy=True)
+                rollout["next_states"].append(next_state)
                 rollout["terminals"].append(terminated)
                 rollout["dones"].append(done)
                 for name, values in decision["extra_data"].items():
@@ -56,7 +57,8 @@ class CollectionLoop(BaseCollectionLoop):
 
                 if done:
                     next_observation, _ = env.reset()
-                self.observations[i] = np.array(next_observation, copy=True)
+                    next_state = np.array(next_observation, copy=True)
+                self.observations[i] = next_state
 
         rollout = {}
         for name in fields:
