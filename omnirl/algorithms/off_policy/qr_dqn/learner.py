@@ -3,7 +3,6 @@ import os
 
 import ray
 import torch
-import torch.distributed as torch_dist
 import torch.nn as nn
 import torch.optim as optim
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -55,20 +54,15 @@ class Learner(BaseLearner):
         master_addr: str = "127.0.0.1",
         master_port: int = 29500,
     ):
-        super().__init__(seed=seed, ckpt_dir=ckpt_dir, device=device)
-
-        # Initialize distributed training
-        self.rank = rank
-        self.is_distributed = world_size > 1
-
-        if self.is_distributed and not torch_dist.is_initialized():
-            backend = "nccl" if self.device.type == "cuda" else "gloo"
-            torch_dist.init_process_group(
-                backend=backend,
-                init_method=f"tcp://{master_addr}:{master_port}",
-                rank=self.rank,
-                world_size=world_size,
-            )
+        super().__init__(
+            seed=seed,
+            ckpt_dir=ckpt_dir,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            master_addr=master_addr,
+            master_port=master_port,
+        )
 
         # Initialize parameters
         self.gamma = gamma
