@@ -92,7 +92,6 @@ class Learner(BaseLearner):
             self.target_entropy = target_entropy
 
         # Initialize online network and target network
-        self.version = 0
         network_kwargs = dict(network_kwargs or {})
         actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
         critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))

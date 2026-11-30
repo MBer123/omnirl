@@ -92,7 +92,6 @@ class Learner(BaseLearner):
         self.target_kl = target_kl
 
         # Initialize actor and critic networks
-        self.version = 0
         network_kwargs = dict(network_kwargs or {})
         actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
         critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))

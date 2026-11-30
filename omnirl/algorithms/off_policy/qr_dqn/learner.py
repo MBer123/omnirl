@@ -71,7 +71,6 @@ class Learner(BaseLearner):
         self.num_quantiles = num_quantiles
 
         # Initialize online network and target network
-        self.version = 0
         network_kwargs = dict(network_kwargs or {})
         layer_type = network_kwargs.pop("layer_type")
         q_net = QuantileQNetwork(

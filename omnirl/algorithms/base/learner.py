@@ -8,9 +8,18 @@ from omnirl.utils.seed import set_global_seed
 
 
 class BaseLearner(ABC):
-    """Shared learner interface used by the training runner."""
+    """
+    Shared learner interface used by the training runner.
 
-    version: int
+    Args:
+        seed: Random seed used to ensure consistent results across runs.
+        ckpt_dir: Directory path to save model checkpoints.
+        device: Torch device to run the networks on.
+        rank: Distributed learner rank.
+        world_size: Total number of distributed learners.
+        master_addr: Master address used to initialize distributed training.
+        master_port: Master port used to initialize distributed training.
+    """
 
     def __init__(
         self,
@@ -49,6 +58,9 @@ class BaseLearner(ABC):
                 rank=self.rank,
                 world_size=world_size,
             )
+
+        # Initialize model version
+        self.version = 0
 
     @staticmethod
     def _state_dict(model):
