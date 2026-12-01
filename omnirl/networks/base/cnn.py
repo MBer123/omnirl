@@ -52,7 +52,9 @@ class CNN(nn.Sequential):
 
     def forward(self, state):
         """Return flattened CNN features."""
-        state = state.permute(0, 3, 1, 2).contiguous()
+        state = state.permute(0, 3, 1, 2)
+        if state.device.type != "cpu":
+            state = state.contiguous()
         if self.normalize_images:
             state = state / 255.0
         x = self.layers(state).flatten(1)

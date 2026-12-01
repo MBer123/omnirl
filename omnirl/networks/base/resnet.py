@@ -119,10 +119,12 @@ class ResNet(nn.Module):
 
     def forward(self, state):
         """Return projected residual image features."""
-        x = state.permute(0, 3, 1, 2).contiguous()
+        state = state.permute(0, 3, 1, 2)
+        if state.device.type != "cpu":
+            state = state.contiguous()
         if self.normalize_images:
-            x = x / 255.0
-        x = self.stem(x)
+            state = state / 255.0
+        x = self.stem(state)
         x = self.stages(x)
         x = self.pool(F.relu(x)).flatten(1)
         return self.projection(x)
