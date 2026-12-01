@@ -174,6 +174,7 @@ class ReplayBuffer(BaseBuffer):
         return {
             "available_data": self.available_size,
             "collected_data": self.collected_size,
+            "collection_version": None,
         }
 
 

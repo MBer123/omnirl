@@ -88,21 +88,46 @@ class Sampler:
             self.version = version
         return executor.submit(self._fetch_weights, weight_store, self.version)
 
-    def _can_collect(self, memory):
-        """Check dynamic admission only for buffers that need backpressure."""
-        if not self.needs_backpressure:
+    def _prepare_collection(self, memory, weight_store):
+        """Check admission first and fetch weights only when the buffer requires it."""
+        if self.version >= 0 and ray.get(memory.can_sample.remote(self.version)):
             return True
+
+        while True:
+            stats = ray.get(memory.stats.remote())
+            required_version = stats["collection_version"]
+            if required_version is not None:
+                break
+            time.sleep(0.001)
+
+        if self.version >= 0 and self.version >= required_version:
+            return False
+
+        weights, version = self._fetch_weights(weight_store, self.version)
+        if weights is None or version < required_version:
+            return False
+
+        self.policy.set_weights(weights, version)
+        self.version = version
         return ray.get(memory.can_sample.remote(self.version))
 
     def rollout(self, memory, weight_store):
         """Continuously collect environment data and send it to the buffer."""
         pending_add = None
-        self.needs_backpressure = ray.get(memory.needs_backpressure.remote())
+        needs_backpressure = ray.get(memory.needs_backpressure.remote())
+        needs_fresh_weights = ray.get(memory.needs_fresh_weights.remote())
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             while True:
-                self.pending_weights = self._sync_weights(weight_store, executor)
-                if not self._can_collect(memory):
+                if needs_fresh_weights:
+                    can_collect = self._prepare_collection(memory, weight_store)
+                else:
+                    self.pending_weights = self._sync_weights(weight_store, executor)
+                    can_collect = not needs_backpressure
+                    if not can_collect:
+                        can_collect = ray.get(memory.can_sample.remote(self.version))
+
+                if not can_collect:
                     time.sleep(0.001)
                     continue
 

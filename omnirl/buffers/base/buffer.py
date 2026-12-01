@@ -1,4 +1,11 @@
 from abc import ABC, abstractmethod
+from typing import TypedDict
+
+
+class BufferStats(TypedDict):
+    available_data: int
+    collected_data: int
+    collection_version: int | None
 
 
 class BaseBuffer(ABC):
@@ -45,6 +52,6 @@ class BaseBuffer(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def stats(self) -> dict[str, int]:
-        """Return statistics including available_data and collected_data."""
+    def stats(self) -> BufferStats:
+        """Return available_data, collected_data, and collection_version."""
         raise NotImplementedError

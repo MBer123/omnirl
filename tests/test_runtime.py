@@ -3,7 +3,7 @@ import threading
 import unittest
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import ray
@@ -40,6 +40,87 @@ class MetricEvaluator:
     def get_weight(self):
         """Return the weight received by the evaluator."""
         return self.weight
+
+
+class SamplerCollectionTest(unittest.TestCase):
+    def setUp(self):
+        sampler_class = Sampler.__ray_metadata__.modified_class
+        self.sampler = sampler_class.__new__(sampler_class)
+        self.sampler.policy = Mock()
+        self.sampler.collection = Mock()
+        self.sampler.collection.run.return_value = {}
+        self.sampler.fragment_length = 1
+        self.sampler.version = -1
+        self.sampler.pending_weights = None
+        self.memory = Mock()
+        self.memory.needs_backpressure.remote.return_value = True
+        self.memory.add.remote.side_effect = RuntimeError("fragment accepted")
+        self.store = Mock()
+
+    def collect_one_fragment(self):
+        with patch.object(ray, "get", side_effect=lambda result: result):
+            with self.assertRaisesRegex(RuntimeError, "fragment accepted"):
+                self.sampler.rollout(self.memory, self.store)
+        self.memory.needs_fresh_weights.remote.assert_called_once_with()
+        self.sampler.collection.run.assert_called_once()
+
+    def test_collection_waits_for_weights_and_admission(self):
+        self.memory.needs_fresh_weights.remote.return_value = True
+        versions = (-1, None, None, 0, 8, 8, 8)
+        side_effect = [{"collection_version": v} for v in versions]
+        self.memory.stats.remote.side_effect = side_effect
+        self.memory.can_sample.remote.side_effect = [False] * 6 + [True]
+        snapshots = [({"w": 0}, 0), (None, 0), ({"w": 6}, 6), ({"w": 9}, 9)]
+        self.sampler._fetch_weights = Mock(side_effect=snapshots)
+
+        self.collect_one_fragment()
+
+        expected_queries = [call(self.store, v) for v in (-1, 0, 0, 0)]
+        self.assertEqual(self.sampler._fetch_weights.call_args_list, expected_queries)
+        expected_loads = [call({"w": 0}, 0), call({"w": 9}, 9)]
+        self.assertEqual(self.sampler.policy.set_weights.call_args_list, expected_loads)
+        expected_checks = [call(0)] * 5 + [call(9), call(9)]
+        self.assertEqual(self.memory.can_sample.remote.call_args_list, expected_checks)
+        self.assertEqual(self.memory.stats.remote.call_count, len(versions))
+        self.memory.add.remote.assert_called_once_with({"version": 9})
+
+    def test_admitted_version_skips_stats_and_weight_lookup(self):
+        self.memory.needs_fresh_weights.remote.return_value = True
+        self.memory.needs_backpressure.remote.return_value = False
+        self.memory.can_sample.remote.return_value = True
+        self.sampler.version = 7
+        self.sampler._fetch_weights = Mock()
+
+        self.collect_one_fragment()
+
+        self.memory.can_sample.remote.assert_called_once_with(7)
+        self.memory.stats.remote.assert_not_called()
+        self.sampler._fetch_weights.assert_not_called()
+        self.memory.add.remote.assert_called_once_with({"version": 7})
+
+    def test_untracked_collection_uses_prefetch_and_admission(self):
+        self.memory.needs_fresh_weights.remote.return_value = False
+        self.memory.can_sample.remote.side_effect = [False, True]
+        self.sampler.version = 7
+        self.sampler._sync_weights = Mock()
+
+        self.collect_one_fragment()
+
+        self.memory.stats.remote.assert_not_called()
+        self.assertEqual(self.sampler._sync_weights.call_count, 2)
+        expected_checks = [call(7), call(7)]
+        self.assertEqual(self.memory.can_sample.remote.call_args_list, expected_checks)
+        self.memory.add.remote.assert_called_once_with({"version": 7})
+
+    def test_collection_skips_admission_without_backpressure(self):
+        self.memory.needs_fresh_weights.remote.return_value = False
+        self.memory.needs_backpressure.remote.return_value = False
+        self.sampler._sync_weights = Mock()
+
+        self.collect_one_fragment()
+
+        self.memory.can_sample.remote.assert_not_called()
+        self.memory.stats.remote.assert_not_called()
 
 
 class RuntimeTest(unittest.TestCase):
@@ -404,7 +485,12 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(ray.get(memory.ready.remote()))
         self.assertIsNone(ray.get(memory.get_batch.remote(0, 1)))
         stats = ray.get(memory.stats.remote())
-        self.assertEqual(stats, {"available_data": 0, "collected_data": 0})
+        expected_stats = {
+            "available_data": 0,
+            "collected_data": 0,
+            "collection_version": -1,
+        }
+        self.assertEqual(stats, expected_stats)
 
         rollout = {
             "version": 0,
@@ -427,7 +513,12 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotIn("extra_data", batch)
         np.testing.assert_array_equal(batch["states"], rollout["states"][:2])
         stats = ray.get(memory.stats.remote())
-        self.assertEqual(stats, {"available_data": 4, "collected_data": 4})
+        expected_stats = {
+            "available_data": 4,
+            "collected_data": 4,
+            "collection_version": None,
+        }
+        self.assertEqual(stats, expected_stats)
 
         ray.get(memory.on_learn.remote([{"version": 1}]))
         self.assertFalse(ray.get(memory.ready.remote()))

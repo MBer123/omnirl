@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
+from omnirl.buffers.rollout_buffer import RolloutBuffer
 
 
 def make_rollout(start, count):
@@ -16,6 +17,37 @@ def make_rollout(start, count):
         "terminals": values % 2 == 0,
         "extra_data": {"hidden_state": values[..., None] * 2},
     }
+
+
+class RolloutBufferTest(unittest.TestCase):
+    def test_collection_version_across_rounds(self):
+        for track_version in (True, False):
+            with self.subTest(track_version=track_version):
+                memory = RolloutBuffer(
+                    1,
+                    np.float32,
+                    2,
+                    is_continuous=True,
+                    batch_size=1,
+                    track_version=track_version,
+                )
+                self.assertEqual(memory.needs_fresh_weights(), track_version)
+                memory.on_learn([{"version": 7}])
+                version = 7 if track_version else None
+                self.assertEqual(memory.stats()["collection_version"], version)
+                self.assertTrue(memory.can_sample(7))
+
+                rollout = make_rollout(0, 1)
+                rollout.update(version=7, dones=rollout["terminals"])
+                memory.add(rollout)
+                self.assertIsNone(memory.stats()["collection_version"])
+                self.assertFalse(memory.can_sample(7))
+
+                memory.on_learn([{"version": 8}])
+                version = 8 if track_version else None
+                self.assertEqual(memory.stats()["collection_version"], version)
+                self.assertEqual(memory.can_sample(7), not track_version)
+                self.assertTrue(memory.can_sample(8))
 
 
 class ReplayBufferTest(unittest.TestCase):
@@ -212,7 +244,11 @@ class ReplayBufferTest(unittest.TestCase):
                 np.testing.assert_array_equal(memory.terminal_memory, expected % 2 == 0)
                 hidden_states = memory.extra_data_memory["hidden_state"][:, 0]
                 np.testing.assert_array_equal(hidden_states, expected * 2)
-                expected_stats = {"available_data": 5, "collected_data": 15}
+                expected_stats = {
+                    "available_data": 5,
+                    "collected_data": 15,
+                    "collection_version": None,
+                }
                 self.assertEqual(memory.stats(), expected_stats)
                 if isinstance(memory, PrioritizedReplayBuffer):
                     np.testing.assert_allclose(memory.priority_memory, 5 + 1e-6)
@@ -277,14 +313,14 @@ class ReplayBufferTest(unittest.TestCase):
             width = memory.tree_capacity
             sums = np.zeros(width)
             minimums = np.full(width, np.inf)
-            sums[:len(priorities)] = priorities
-            minimums[:len(priorities)] = priorities
+            sums[: len(priorities)] = priorities
+            minimums[: len(priorities)] = priorities
             while width > 1:
                 width //= 2
                 sums = sums.reshape(width, 2).sum(axis=1)
                 minimums = minimums.reshape(width, 2).min(axis=1)
-                np.testing.assert_array_equal(memory.sum_tree[width:2 * width], sums)
-                min_level = memory.min_tree[width:2 * width]
+                np.testing.assert_array_equal(memory.sum_tree[width : 2 * width], sums)
+                min_level = memory.min_tree[width : 2 * width]
                 np.testing.assert_array_equal(min_level, minimums)
 
     def test_prioritized_sampling_probabilities_and_weights(self):

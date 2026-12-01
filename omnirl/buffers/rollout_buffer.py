@@ -143,7 +143,9 @@ class RolloutBuffer(BaseBuffer):
 
     def stats(self):
         """Return statistics describing the current state of the rollout buffer."""
+        version = self.version if self.track_version and not self.is_ready else None
         return {
             "available_data": self.available_chunks * self.unroll_length,
             "collected_data": self.collected_chunks * self.unroll_length,
+            "collection_version": version,
         }
