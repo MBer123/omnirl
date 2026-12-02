@@ -1,11 +1,11 @@
 import numpy as np
 import torch
 
-from omnirl.algorithms.base import BasePolicy
+from omnirl.algorithms.base.policy import EpsilonGreedyPolicy
 from omnirl.networks.critics import DuelingQNetwork
 
 
-class Policy(BasePolicy):
+class Policy(EpsilonGreedyPolicy):
     """
     Dueling DQN policy used for local inference.
 
@@ -79,19 +79,3 @@ class Policy(BasePolicy):
         q_values = self.q_eval(state)
 
         return torch.argmax(q_values, dim=-1).cpu().numpy()
-
-    @torch.no_grad()
-    def sample_action(self, observations):
-        """Select epsilon-greedy actions for a batch of observations."""
-        observations = np.asarray(observations, dtype=np.float32)
-        state = torch.as_tensor(observations, device=self.device)
-
-        action = torch.randint(self.action_dim, (len(state),)).numpy()
-        if not (self.random_warmup and self.version == 0):
-            random_mask = np.random.random(len(state)) < self.epsilon
-            if not random_mask.all():
-                q_values = self.q_eval(state)
-                greedy_action = torch.argmax(q_values, dim=-1).cpu().numpy()
-                action = np.where(random_mask, action, greedy_action)
-
-        return {"action": action, "env_action": action, "extra_data": {}}

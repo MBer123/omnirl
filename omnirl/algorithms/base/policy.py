@@ -28,7 +28,31 @@ class BasePolicy(ABC):
         raise NotImplementedError
 
 
-class DQNPolicy(BasePolicy):
+class EpsilonGreedyPolicy(BasePolicy):
+    """Shared exploration rule for discrete Q-learning policies."""
+
+    @torch.no_grad()
+    def sample_action(self, observations):
+        """Select epsilon-greedy actions for a batch of observations."""
+        observations = np.asarray(observations, dtype=np.float32)
+        batch_size = len(observations)
+        action = torch.randint(self.action_dim, (batch_size,)).numpy()
+
+        if not (self.random_warmup and self.version == 0):
+            if batch_size == 1:
+                explore = np.random.random() < self.epsilon
+                if not explore:
+                    action = self.choose_action(observations)
+            else:
+                random_mask = np.random.random(batch_size) < self.epsilon
+                if not random_mask.all():
+                    greedy_action = self.choose_action(observations)
+                    action = np.where(random_mask, action, greedy_action)
+
+        return {"action": action, "env_action": action, "extra_data": {}}
+
+
+class DQNPolicy(EpsilonGreedyPolicy):
     """
     Shared epsilon-greedy policy for DQN, DDQN, and PER-DQN.
 
@@ -102,22 +126,6 @@ class DQNPolicy(BasePolicy):
         q_values = self.q_eval(state)
 
         return torch.argmax(q_values, dim=-1).cpu().numpy()
-
-    @torch.no_grad()
-    def sample_action(self, observations):
-        """Select epsilon-greedy actions for a batch of observations."""
-        observations = np.asarray(observations, dtype=np.float32)
-        state = torch.as_tensor(observations, device=self.device)
-
-        action = torch.randint(self.action_dim, (len(state),)).numpy()
-        if not (self.random_warmup and self.version == 0):
-            random_mask = np.random.random(len(state)) < self.epsilon
-            if not random_mask.all():
-                q_values = self.q_eval(state)
-                greedy_action = torch.argmax(q_values, dim=-1).cpu().numpy()
-                action = np.where(random_mask, action, greedy_action)
-
-        return {"action": action, "env_action": action, "extra_data": {}}
 
 
 class DeterministicPolicy(BasePolicy):
