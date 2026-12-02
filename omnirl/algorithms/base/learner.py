@@ -1,6 +1,7 @@
 import os
 from abc import ABC, abstractmethod
 
+import numpy as np
 import torch
 import torch.distributed as torch_dist
 
@@ -103,6 +104,28 @@ class BaseLearner(ABC):
     def learn(self, batch: dict) -> dict:
         """Update from a batch and return log, memory, version and trained_samples."""
         raise NotImplementedError
+
+    def learn_from_batches(self, *batches: dict) -> dict:
+        """Train once and return one feedback dict per source buffer, in batch order."""
+        if len(batches) == 1:
+            info = self.learn(batches[0])
+            return {**info, "memory": [info["memory"]]}
+
+        merged = {}
+        for key in batches[0]:
+            merged[key] = np.concatenate([batch[key] for batch in batches])
+        info = self.learn(merged)
+        buffer_infos = []
+        start = 0
+        for batch in batches:
+            end = start + len(batch["rewards"])
+            buffer_info = info["memory"].copy()
+            for key, value in buffer_info.items():
+                if np.ndim(value):
+                    buffer_info[key] = value[start:end]
+            buffer_infos.append(buffer_info)
+            start = end
+        return {**info, "memory": buffer_infos}
 
     @abstractmethod
     def save_checkpoint(self) -> None:

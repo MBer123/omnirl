@@ -365,14 +365,17 @@ class Runner:
         batch_refs = []
         num_buffers = len(self.memories)
         num_learners = len(self.learners)
-        for i in range(num_learners):
+        num_routes = max(num_buffers, num_learners)
+        for i in range(num_routes):
             local_rank, buffer_index = divmod(i, num_buffers)
             memory = self.memories[buffer_index]
-            local_world_size = len(range(buffer_index, num_learners, num_buffers))
+            local_world_size = len(range(buffer_index, num_routes, num_buffers))
             batch_refs.append(memory.get_batch.remote(local_rank, local_world_size))
 
-        lb_zip = zip(self.learners, batch_refs)
-        learn_list = [learner.learn.remote(batch_ref) for learner, batch_ref in lb_zip]
+        learn_list = []
+        for i, learner in enumerate(self.learners):
+            refs = batch_refs[i::num_learners]
+            learn_list.append(learner.learn_from_batches.remote(*refs))
 
         version = self.version + len(self.inflight_updates) + 1
         weights_ref = None
@@ -415,7 +418,9 @@ class Runner:
             self.weight_store.set.remote([weights_ref], self.version)
         num_buffers = len(self.memories)
         for i, memory in enumerate(self.memories):
-            memory_infos = [info["memory"] for info in infos[i::num_buffers]]
+            source_index, rank = divmod(i, len(infos))
+            rank_infos = infos[rank::num_buffers]
+            memory_infos = [info["memory"][source_index] for info in rank_infos]
             memory.on_learn.remote(memory_infos)
 
     def _log_info(self, force=False):

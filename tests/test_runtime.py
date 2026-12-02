@@ -9,6 +9,7 @@ import numpy as np
 import ray
 import torch
 
+from omnirl.algorithms.base import BaseLearner
 from omnirl.buffers import PrioritizedReplayBuffer, ReplayBuffer, RolloutBuffer
 from omnirl.envs.gymnasium import EvaluationLoop
 from omnirl.runtime.runner import Runner
@@ -123,6 +124,26 @@ class SamplerCollectionTest(unittest.TestCase):
         self.memory.stats.remote.assert_not_called()
 
 
+class BufferRoutingTest(unittest.TestCase):
+    def test_merged_rows_and_feedback_with_overlapping_indices(self):
+        first = {"rewards": np.array([11, 12]), "indices": np.array([0, 1])}
+        second = {"rewards": np.array([21]), "indices": np.array([0])}
+        feedback = {"td_errors": np.array([1.5, 2.5, 3.5]), "version": 7}
+        learner = Mock()
+        learner.learn.return_value = {"memory": feedback}
+
+        result = BaseLearner.learn_from_batches(learner, first, second)
+
+        learner.learn.assert_called_once()
+        batch = learner.learn.call_args.args[0]
+        np.testing.assert_array_equal(batch["rewards"], [11, 12, 21])
+        np.testing.assert_array_equal(batch["indices"], [0, 1, 0])
+        first_info, second_info = result["memory"]
+        np.testing.assert_array_equal(first_info["td_errors"], [1.5, 2.5])
+        np.testing.assert_array_equal(second_info["td_errors"], [3.5])
+        self.assertEqual((first_info["version"], second_info["version"]), (7, 7))
+
+
 class RuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -198,9 +219,9 @@ class RuntimeTest(unittest.TestCase):
                 runner.version = start
                 runner.trained_samples = 0
                 runner.inflight_updates = deque()
-                learn = runner.learner.learn.remote
+                learn = runner.learner.learn_from_batches.remote
                 learn.side_effect = [
-                    ray.put(dict(version=v, memory={}, log={}, trained_samples=1))
+                    ray.put(dict(version=v, memory=[{}], log={}, trained_samples=1))
                     for v in range(start + 1, runner.max_updates + 1)
                 ]
                 export = runner.learner.get_weights.remote

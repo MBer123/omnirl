@@ -18,6 +18,7 @@ class IntegrationTest(unittest.TestCase):
         fragment_length=1,
         num_buffers=1,
         max_updates=1,
+        num_learners=None,
     ):
         with tempfile.TemporaryDirectory() as ckpt_dir:
             runner_kwargs = {
@@ -26,7 +27,7 @@ class IntegrationTest(unittest.TestCase):
                 "agent_config": agent_config,
                 "env_config": {"id": "CartPole-v1"},
                 "ckpt_dir": ckpt_dir,
-                "num_learners": num_buffers,
+                "num_learners": num_buffers if num_learners is None else num_learners,
                 "num_samplers": num_buffers,
                 "num_buffers": num_buffers,
                 "num_envs_per_sampler": num_envs,
@@ -97,9 +98,15 @@ class IntegrationTest(unittest.TestCase):
         trained_samples = self.run_updates(ppo, agent_config, **rollout_kwargs)
         self.assertEqual(trained_samples, 6)
 
-        rollout_kwargs.update(num_buffers=2, max_updates=2)
-        trained_samples = self.run_updates(ppo, agent_config, **rollout_kwargs)
-        self.assertEqual(trained_samples, 12)
+        cases = ((2, 2, 6), (1, 2, 6), (2, 3, 9), (3, 2, 12))
+        for num_learners, num_buffers, batch_size in cases:
+            with self.subTest(num_learners=num_learners, num_buffers=num_buffers):
+                agent_config["memory"]["batch_size"] = batch_size
+                rollout_kwargs.update(
+                    num_learners=num_learners, num_buffers=num_buffers, max_updates=2
+                )
+                trained_samples = self.run_updates(ppo, agent_config, **rollout_kwargs)
+                self.assertEqual(trained_samples, 2 * batch_size)
 
 
 if __name__ == "__main__":
