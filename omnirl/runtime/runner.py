@@ -140,9 +140,7 @@ class Runner:
             memory = agent.Memory.options(**options)
             self.memories.append(memory.remote(**state_spec, **memory_kwargs))
         memory = self.memories[0]
-        supports_prefetch = ray.get(memory.supports_prefetch.remote())
-        if weight_publish_interval > 1 and ray.get(memory.needs_fresh_weights.remote()):
-            weight_publish_interval = 1
+        prefetch_ref = memory.supports_prefetch.remote()
 
         # Initialize learner
         self.learners = []
@@ -219,7 +217,10 @@ class Runner:
 
         # Initialize training configuration
         self.max_updates = max_updates
+        supports_prefetch = ray.get(prefetch_ref)
         self.prefetch_depth = max(1, prefetch_depth) if supports_prefetch else 1
+        if weight_publish_interval > 1 and ray.get(memory.needs_fresh_weights.remote()):
+            weight_publish_interval = 1
         self.weight_publish_interval = weight_publish_interval
         self.save_interval = save_interval
         self.log_interval = log_interval
