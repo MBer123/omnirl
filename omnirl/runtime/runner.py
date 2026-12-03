@@ -169,6 +169,14 @@ class Runner:
         weight_store = WeightStore.options(**options)
         self.weight_store = weight_store.remote([init_weights_ref], init_version)
 
+        # Initialize policy builder
+        policy_builder = partial(
+            agent.Policy,
+            network_kwargs=network_kwargs,
+            **action_spec,
+            **policy_kwargs,
+        )
+
         # Initialize samplers
         self.samplers = []
         role = "collection"
@@ -179,12 +187,9 @@ class Runner:
             seed = None if sampler_seed is None else sampler_seed + offset
             self.samplers.append(
                 Sampler.options(**options).remote(
-                    policy_cls=agent.Policy,
-                    collection_cls=environment.CollectionLoop,
                     env_builder=env_builder,
-                    action_spec=action_spec,
-                    network_kwargs=network_kwargs,
-                    policy_kwargs=policy_kwargs,
+                    policy_builder=policy_builder,
+                    collection_cls=environment.CollectionLoop,
                     num_envs_per_sampler=num_envs_per_sampler,
                     collection_fragment_length=collection_fragment_length,
                     device=device,
@@ -202,12 +207,9 @@ class Runner:
             seed = None if evaluator_seed is None else evaluator_seed + offset
             self.evaluators.append(
                 Evaluator.options(**options).remote(
-                    policy_cls=agent.Policy,
-                    evaluation_cls=environment.EvaluationLoop,
                     env_builder=env_builder,
-                    action_spec=action_spec,
-                    network_kwargs=network_kwargs,
-                    policy_kwargs=policy_kwargs,
+                    policy_builder=policy_builder,
+                    evaluation_cls=environment.EvaluationLoop,
                     num_envs_per_evaluator=num_envs_per_evaluator,
                     num_episodes_per_env=num_episodes_per_env,
                     device=device,

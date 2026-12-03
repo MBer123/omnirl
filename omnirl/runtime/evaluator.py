@@ -13,12 +13,9 @@ class Evaluator:
     Generic distributed evaluation worker.
 
     Args:
-        policy_cls: Algorithm-specific policy class.
-        evaluation_cls: Environment-specific evaluation loop class.
         env_builder: Callable that builds an environment instance.
-        action_spec: Environment arguments for policy initialization.
-        network_kwargs: Keyword arguments used to build the policy network.
-        policy_kwargs: Keyword arguments used to build the policy.
+        policy_builder: Callable that builds a policy on the given device.
+        evaluation_cls: Environment-specific evaluation loop class.
         num_envs_per_evaluator: Number of environments sharing one inference batch.
         num_episodes_per_env: Number of episodes per environment during evaluation.
         device: Torch device to run the policy on.
@@ -27,12 +24,9 @@ class Evaluator:
 
     def __init__(
         self,
-        policy_cls: type,
-        evaluation_cls: type,
         env_builder: Callable[[], Any],
-        action_spec: dict,
-        network_kwargs: dict | None = None,
-        policy_kwargs: dict | None = None,
+        policy_builder: Callable[..., Any],
+        evaluation_cls: type,
         num_envs_per_evaluator: int = 1,
         num_episodes_per_env: int = 1,
         device: str = "cpu",
@@ -46,13 +40,8 @@ class Evaluator:
         if seed is not None:
             set_global_seed(seed)
 
-        # Initialize abstract algorithm
-        self.policy = policy_cls(
-            network_kwargs=network_kwargs,
-            device=device,
-            **action_spec,
-            **policy_kwargs,
-        )
+        # Initialize policy
+        self.policy = policy_builder(device=device)
 
         # Initialize environment components
         self.evaluation = evaluation_cls(

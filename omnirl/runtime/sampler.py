@@ -15,12 +15,9 @@ class Sampler:
     Generic distributed sampling worker.
 
     Args:
-        policy_cls: Algorithm-specific policy class.
-        collection_cls: Environment-specific collection loop class.
         env_builder: Callable that builds an environment instance.
-        action_spec: Environment arguments for policy initialization.
-        network_kwargs: Keyword arguments used to build the policy network.
-        policy_kwargs: Keyword arguments used to build the policy.
+        policy_builder: Callable that builds a policy on the given device.
+        collection_cls: Environment-specific collection loop class.
         num_envs_per_sampler: Number of environments sharing one inference batch.
         collection_fragment_length: Steps collected per environment per transfer.
         device: Torch device to run the policy on.
@@ -29,12 +26,9 @@ class Sampler:
 
     def __init__(
         self,
-        policy_cls: type,
-        collection_cls: type,
         env_builder: Callable[[], Any],
-        action_spec: dict,
-        network_kwargs: dict | None = None,
-        policy_kwargs: dict | None = None,
+        policy_builder: Callable[..., Any],
+        collection_cls: type,
         num_envs_per_sampler: int = 1,
         collection_fragment_length: int = 1,
         device: str = "cpu",
@@ -48,13 +42,8 @@ class Sampler:
         if seed is not None:
             set_global_seed(seed)
 
-        # Initialize abstract algorithm
-        self.policy = policy_cls(
-            network_kwargs=network_kwargs,
-            device=device,
-            **action_spec,
-            **policy_kwargs,
-        )
+        # Initialize policy
+        self.policy = policy_builder(device=device)
 
         # Initialize environment components
         self.collection = collection_cls(
