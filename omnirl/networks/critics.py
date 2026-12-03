@@ -1,10 +1,10 @@
 import torch
 import torch.nn as nn
 
-from omnirl.networks.base import CNN, MLP, ResNet
+from omnirl.networks.base import Network
 
 
-class ValueCriticNetwork(nn.Module):
+class ValueCriticNetwork(Network):
     """
     A simple critic network.
 
@@ -16,39 +16,24 @@ class ValueCriticNetwork(nn.Module):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         layer_type: str,
         network_kwargs: dict | None = None,
     ):
-        super().__init__()
-
-        # Initialize network configuration
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = layer_type.upper()
-
-        # Select the configured feature network.
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
+        super().__init__(state_dim, layer_type, network_kwargs)
 
         # Initialize the value head
         self.output = nn.Linear(self.layers.output_dim, 1)
 
-    def forward(self, state):
-        """Return state value V(s)."""
-        x = self.layers(state)
-        return self.output(x)
+    def _forward_head(self, features):
+        """Return the value of the encoded state."""
+        return self.output(features)
 
 
 # ==================== Continuous Q Networks ====================
 
 
-class QCriticNetwork(nn.Module):
+class QCriticNetwork(Network):
     """
     A simple critic network.
 
@@ -61,26 +46,12 @@ class QCriticNetwork(nn.Module):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         network_kwargs: dict | None = None,
     ):
-        super().__init__()
-
-        # Initialize network configuration
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = layer_type.upper()
-
-        # Select the configured feature network.
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
+        super().__init__(state_dim, layer_type, network_kwargs)
 
         # Initialize the Q-network head
         self.head_dim = self.layers.output_dim
@@ -92,15 +63,18 @@ class QCriticNetwork(nn.Module):
             nn.Linear(self.head_dim, 1),
         )
 
-    def _encode(self, state, action):
-        state_features = self.layers(state)
-        joint_feature = torch.cat([state_features, action], dim=-1)
-        return joint_feature
+    def _forward_head(self, features):
+        """Apply the Q head to the combined state and action features."""
+        return self.output(features)
 
-    def forward(self, state, action):
-        """Return Q(s, a) for continuous actions."""
-        x = self._encode(state, action)
-        return self.output(x)
+    def forward(self, state, action, hidden_states=None):
+        """Return Q(s, a) for continuous actions and any updated recurrent state."""
+        features, next_hidden_states = self._encode(state, hidden_states)
+        joint_features = torch.cat([features, action], dim=-1)
+        prediction = self._forward_head(joint_features)
+        if next_hidden_states is not None:
+            return prediction, next_hidden_states
+        return prediction
 
 
 class QuantileCriticNetwork(QCriticNetwork):
@@ -117,7 +91,7 @@ class QuantileCriticNetwork(QCriticNetwork):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         num_quantiles: int = 25,
@@ -138,7 +112,7 @@ class QuantileCriticNetwork(QCriticNetwork):
 # ==================== Discret Q Networks ====================
 
 
-class DeepQNetwork(nn.Module):
+class DeepQNetwork(Network):
     """
     A simple Q-network.
 
@@ -151,36 +125,21 @@ class DeepQNetwork(nn.Module):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         network_kwargs: dict | None = None,
     ):
-        super().__init__()
-
-        # Initialize network configuration
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = layer_type.upper()
-
-        # Select the configured feature network.
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
+        super().__init__(state_dim, layer_type, network_kwargs)
 
         # Initialize the Q-network head
         self.action_dim = action_dim
         self.head_dim = self.layers.output_dim
         self.output = nn.Linear(self.head_dim, self.action_dim)
 
-    def forward(self, state):
-        """Return Q-values for all actions given the input state."""
-        x = self.layers(state)
-        return self.output(x)
+    def _forward_head(self, features):
+        """Return Q-values for all actions."""
+        return self.output(features)
 
 
 class DuelingQNetwork(DeepQNetwork):
@@ -196,7 +155,7 @@ class DuelingQNetwork(DeepQNetwork):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         network_kwargs: dict | None = None,
@@ -219,11 +178,10 @@ class DuelingQNetwork(DeepQNetwork):
             }
         )
 
-    def forward(self, state):
+    def _forward_head(self, features):
         """Return Q-values for all actions given the input state."""
-        x = self.layers(state)
-        V = self.output["V"](x)
-        A = self.output["A"](x)
+        V = self.output["V"](features)
+        A = self.output["A"](features)
         return V + A - A.mean(dim=-1, keepdim=True)
 
 
@@ -241,7 +199,7 @@ class QuantileQNetwork(DeepQNetwork):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         num_quantiles: int = 25,
@@ -253,10 +211,9 @@ class QuantileQNetwork(DeepQNetwork):
         self.num_quantiles = num_quantiles
         self.output = nn.Linear(self.head_dim, action_dim * num_quantiles)
 
-    def forward(self, state):
+    def _forward_head(self, features):
         """Return quantile values for all actions given the input state."""
-        x = self.layers(state)
-        x = self.output(x)
+        x = self.output(features)
         return x.view(-1, self.action_dim, self.num_quantiles)
 
 
@@ -274,7 +231,7 @@ class CategoricalQNetwork(DeepQNetwork):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         num_atoms: int = 51,
@@ -286,8 +243,7 @@ class CategoricalQNetwork(DeepQNetwork):
         self.num_atoms = num_atoms
         self.output = nn.Linear(self.head_dim, action_dim * num_atoms)
 
-    def forward(self, state):
+    def _forward_head(self, features):
         """Return Q-logits for all actions given the input state."""
-        x = self.layers(state)
-        x = self.output(x)
+        x = self.output(features)
         return x.view(-1, self.action_dim, self.num_atoms)

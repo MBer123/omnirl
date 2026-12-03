@@ -14,7 +14,7 @@ from omnirl.networks import (
     StochasticActorNetwork,
     ValueCriticNetwork,
 )
-from omnirl.networks.base import CNN, MLP, ResNet
+from omnirl.networks.base.core import CNN, MLP, ResNet
 
 
 class NetworkTest(unittest.TestCase):
@@ -140,6 +140,59 @@ class NetworkTest(unittest.TestCase):
         }
         quantile_critic = QuantileCriticNetwork(**quantile_critic_kwargs)
         self.assertEqual(quantile_critic(states, actions).shape, (4, 7))
+
+    @torch.no_grad()
+    def test_lstm_sequence_matches_stepwise_inference(self):
+        states = torch.randn(3, 2, 6)
+        first_actions = torch.randn(3, 2)
+        last_actions = torch.randn(3, 2)
+        feature_kwargs = {
+            "state_dim": 6,
+            "layer_type": "LSTM",
+            "network_kwargs": {"lstm_hidden_dim": 8, "lstm_num_layers": 2},
+        }
+        action_kwargs = {"action_dim": 2}
+        continuous_kwargs = {**action_kwargs, "is_continuous": True}
+        quantile_kwargs = {**action_kwargs, "num_quantiles": 5}
+        categorical_kwargs = {**action_kwargs, "num_atoms": 7}
+        network_cases = (
+            (StochasticActorNetwork, action_kwargs, (3, 2)),
+            (StochasticActorNetwork, continuous_kwargs, (3, 2)),
+            (DeterministicActorNetwork, action_kwargs, (3, 2)),
+            (ValueCriticNetwork, {"state_dim": (2, 6)}, (3, 1)),
+            (QCriticNetwork, action_kwargs, (3, 1)),
+            (QuantileCriticNetwork, quantile_kwargs, (3, 5)),
+            (DeepQNetwork, action_kwargs, (3, 2)),
+            (DuelingQNetwork, action_kwargs, (3, 2)),
+            (CategoricalQNetwork, categorical_kwargs, (3, 2, 7)),
+            (QuantileQNetwork, quantile_kwargs, (3, 2, 5)),
+        )
+        for network_cls, kwargs, shape in network_cases:
+            with self.subTest(network=network_cls.__name__, kwargs=kwargs):
+                model_kwargs = {**feature_kwargs, **kwargs}
+                network = network_cls(**model_kwargs)
+                first_args = last_args = ()
+                if isinstance(network, QCriticNetwork):
+                    first_args = (first_actions,)
+                    last_args = (last_actions,)
+
+                output, hidden_states = network(states, *last_args)
+                self.assertIsInstance(hidden_states, tuple)
+                hidden, cell = hidden_states
+                self.assertEqual(hidden.shape, (2, 3, 8))
+                self.assertEqual(cell.shape, (2, 3, 8))
+                if kwargs.get("is_continuous"):
+                    self.assertIsInstance(output, tuple)
+                    mean, log_std = output
+                    self.assertEqual(mean.shape, shape)
+                    self.assertEqual(log_std.shape, shape)
+                else:
+                    self.assertEqual(output.shape, shape)
+
+                _, first_states = network(states[:, 0], *first_args)
+                last_state = states[:, 1]
+                last_step = network(last_state, *last_args, hidden_states=first_states)
+                torch.testing.assert_close(last_step, (output, hidden_states))
 
     def test_cnn_network_outputs(self):
         state_dim = (8, 8, 3)

@@ -1,10 +1,10 @@
 import torch
 import torch.nn as nn
 
-from omnirl.networks.base import CNN, MLP, ResNet
+from omnirl.networks.base import Network
 
 
-class StochasticActorNetwork(nn.Module):
+class StochasticActorNetwork(Network):
     """
     A simple actor network.
 
@@ -20,7 +20,7 @@ class StochasticActorNetwork(nn.Module):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         is_continuous: bool = False,
@@ -28,24 +28,12 @@ class StochasticActorNetwork(nn.Module):
         log_std_max: float = 2.0,
         network_kwargs: dict | None = None,
     ):
-        super().__init__()
+        super().__init__(state_dim, layer_type, network_kwargs)
 
         # Initialize network configuration
         self.is_continuous = is_continuous
         self.log_std_min = log_std_min
         self.log_std_max = log_std_max
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = layer_type.upper()
-
-        # Select the configured feature network.
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
 
         # Initialize the actor head based on the action type
         head_dim = self.layers.output_dim
@@ -55,13 +43,11 @@ class StochasticActorNetwork(nn.Module):
         else:
             self.action_logits = nn.Linear(head_dim, action_dim)
 
-    def forward(self, state):
+    def _forward_head(self, features):
         """Return mean and log_std for continuous action, logits for discrete action."""
-        x = self.layers(state)
-
         if self.is_continuous:
-            action_mean = self.action_mean(x)
-            action_log_std = self.action_log_std(x)
+            action_mean = self.action_mean(features)
+            action_log_std = self.action_log_std(features)
             action_log_std = torch.clamp(
                 action_log_std,
                 min=self.log_std_min,
@@ -69,10 +55,10 @@ class StochasticActorNetwork(nn.Module):
             )
             return action_mean, action_log_std
 
-        return self.action_logits(x)
+        return self.action_logits(features)
 
 
-class DeterministicActorNetwork(nn.Module):
+class DeterministicActorNetwork(Network):
     """
     A simple actor network.
 
@@ -85,32 +71,17 @@ class DeterministicActorNetwork(nn.Module):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         layer_type: str,
         network_kwargs: dict | None = None,
     ):
-        super().__init__()
-
-        # Initialize network configuration
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = layer_type.upper()
-
-        # Select the configured feature network.
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
+        super().__init__(state_dim, layer_type, network_kwargs)
 
         # Initialize the actor head
         head_dim = self.layers.output_dim
         self.output = nn.Linear(head_dim, action_dim)
 
-    def forward(self, state):
+    def _forward_head(self, features):
         """Return deterministic action."""
-        x = self.layers(state)
-        return torch.tanh(self.output(x))
+        return torch.tanh(self.output(features))
