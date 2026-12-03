@@ -1,0 +1,18 @@
+env:
+  module: omnirl.envs.gymnasium
+  id: ale_py:ALE/Alien-v5
+  render_mode: null
+
+runner:
+  ckpt_dir: checkpoints/gymnasium/atari/alien
+  eval_model: agent_4096.pth
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 1
+  num_episodes_per_env: 10
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+seed:
+  evaluator: 0

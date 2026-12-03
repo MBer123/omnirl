@@ -1,0 +1,19 @@
+env:
+  module: omnirl.envs.gymnasium
+  id: CliffWalking-v1
+  render_mode: null
+  max_episode_steps: 200
+
+runner:
+  ckpt_dir: checkpoints/gymnasium/toy_text/cliff_walking
+  eval_model: agent_150.pth
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 1
+  num_episodes_per_env: 1
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+seed:
+  evaluator: 20000

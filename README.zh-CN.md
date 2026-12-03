@@ -70,13 +70,13 @@ pip install omnirl-framework
 PyPI 包名为 `omnirl-framework`，Python 导入包名仍为 `omnirl`。安装 Gymnasium 环境依赖：
 
 ```bash
-pip install "gymnasium>=1.0,<2"
+pip install "gymnasium>=1.3,<2"
 ```
 
-BipedalWalker 与 CarRacing 示例需要 Box2D 附加依赖：
+如需安装全部 Gymnasium 示例的附加依赖，运行以下命令。
 
 ```bash
-pip install "gymnasium[box2d]>=1.0,<2"
+pip install "gymnasium[classic-control,box2d,toy-text,jax,mujoco,atari]>=1.3,<2"
 ```
 
 Windows 用户建议使用 `torch>=2.11.0`，以避免多 learner 训练时的 Gloo 初始化错误。
@@ -96,13 +96,13 @@ python -c "import torch; print(torch.cuda.is_available())"
 
 全部 13 种算法的参数模板见 [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms)。
 
-三个环境示例都使用 PPO，每个目录包含 `ppo.yaml`、`train.yaml` 和 `test.yaml`：
+[Gymnasium 环境示例](examples/gymnasium) 都使用 PPO，每个目录包含 `ppo.yaml`、`train.yaml` 和 `test.yaml`。
 
 | 示例目录 | 输入 | 动作空间 | 网络 |
 | --- | --- | --- | --- |
-| `examples/cartpole/` | 状态向量 | 离散 | MLP |
-| `examples/bipedal_walker/` | 状态向量 | 连续 | MLP |
-| `examples/car_racing/` | RGB 图像 | 连续 | CNN |
+| `examples/gymnasium/classic_control/cartpole/` | 状态向量 | 离散 | MLP |
+| `examples/gymnasium/box2d/bipedal_walker/` | 状态向量 | 连续 | MLP |
+| `examples/gymnasium/box2d/car_racing/` | RGB 图像 | 连续 | CNN |
 
 `run.py` 与这些示例文件不随 PyPI 包安装，运行前先获取仓库：
 
@@ -114,10 +114,10 @@ cd omnirl
 在单机上启动 `CartPole-v1` 的 PPO 训练：
 
 ```bash
-python run.py --mode train --runner-config examples/cartpole/train.yaml --agent-config examples/cartpole/ppo.yaml
+python run.py --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-该示例默认使用一个 CPU Learner、一个 Sampler 和一个 Evaluator，执行 100 次参数更新。
+该示例默认使用一个 CPU Learner、一个 Sampler 和一个 Evaluator，执行 391 次参数更新。
 
 如果检测到可用的 Ray 集群，`run.py` 会直接连接；否则会启动本地 Ray 运行时。多节点运行时，先启动 Head 节点：
 
@@ -147,10 +147,10 @@ ray start --address=<head-ip>:6379
 在对应的 `test.yaml` 中设置 `runner.ckpt_dir` 和 `runner.eval_model`，然后运行：
 
 ```bash
-python run.py --mode test --runner-config examples/cartpole/test.yaml --agent-config examples/cartpole/ppo.yaml
+python run.py --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-示例默认加载 `agent_100.pth`；调整训练更新次数后，请同步修改 `runner.eval_model`。
+示例默认加载 `agent_391.pth`；调整训练更新次数后，请同步修改 `runner.eval_model`。
 
 评估指标由所选环境模块定义。总评估回合数为 `evaluator.num_evaluators * evaluator.num_envs_per_evaluator * evaluator.num_episodes_per_env`。
 

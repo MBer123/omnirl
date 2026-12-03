@@ -183,6 +183,50 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                     np.testing.assert_array_equal(observation, expected)
                     self.assertEqual(observation.dtype, expected_dtype)
 
+    def test_scalar_integer_box_observation_encoding(self):
+        one_hot = {"one_hot_observation": True}
+        cases = [
+            ((1,), {}, [-2], [1], np.int32),
+            ((1,), one_hot, [1, 0, 0, 0], [0, 0, 0, 1], np.int64),
+            ((), one_hot, [1, 0, 0, 0], [0, 0, 0, 1], np.int64),
+        ]
+        for shape, options, initial, final, dtype in cases:
+            with self.subTest(shape=shape, options=options):
+                raw_env = gym.Env()
+                raw_env.observation_space = gym.spaces.Box(-2, 1, shape, np.int32)
+                raw_env.action_space = gym.spaces.Box(-1, 2, (1,), np.int32)
+                raw_env.reset = Mock(return_value=(np.full(shape, -2, np.int32), {}))
+                transition = (np.full(shape, 1, np.int32), 0.0, False, False, {})
+                raw_env.step = Mock(return_value=transition)
+                config = {"id": "Example-v0", **options}
+                with patch("gymnasium.make", return_value=raw_env):
+                    spec = EnvProvider.get_spec(config)
+                    env = EnvProvider.build(config)
+                self.addCleanup(env.close)
+
+                self.assertEqual(spec["state_spec"]["state_dim"], len(initial))
+                self.assertEqual(spec["state_spec"]["state_dtype"], dtype)
+                self.assertEqual(env.action_space, gym.spaces.Discrete(4))
+                observations = env.reset()[0], env.step(0)[0]
+                for observation, values in zip(observations, (initial, final)):
+                    expected = np.array(values, dtype=dtype)
+                    np.testing.assert_array_equal(observation, expected, strict=True)
+                    self.assertTrue(env.observation_space.contains(observation))
+                raw_action = raw_env.step.call_args.args[0]
+                np.testing.assert_array_equal(raw_action, np.array([-1], np.int32))
+
+    def test_box_observations_are_preserved_by_default(self):
+        for shape, dtype in (((1,), np.float32), ((2,), np.int32)):
+            with self.subTest(shape=shape, dtype=dtype):
+                raw_env = gym.Env()
+                raw_env.observation_space = gym.spaces.Box(-2, 1, shape, dtype)
+                raw_env.action_space = gym.spaces.Discrete(2)
+                config = {"id": "Example-v0"}
+                with patch("gymnasium.make", return_value=raw_env):
+                    env = EnvProvider.build(config)
+                self.addCleanup(env.close)
+                self.assertIs(env.observation_space, raw_env.observation_space)
+
     def test_integer_box_actions_preserve_bounds_shape_and_dtype(self):
         raw_env = gym.Env()
         raw_env.observation_space = gym.spaces.Box(-1, 1, (2,), np.float32)

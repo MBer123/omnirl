@@ -1,0 +1,40 @@
+env:
+  module: omnirl.envs.gymnasium
+  id: ale_py:ALE/BankHeist-v5
+  render_mode: null
+
+runner:
+  ckpt_dir: checkpoints/gymnasium/atari/bank_heist
+  save_interval: 1800
+  log_interval: 10
+  log_name: log.csv
+  load_checkpoint: true
+
+learner:
+  num_learners: 1
+  max_updates: 4096
+  prefetch_depth: 1
+  weight_publish_interval: 1
+  learner_device: cpu
+
+sampler:
+  num_samplers: 1
+  num_envs_per_sampler: 4
+  collection_fragment_length: 64
+  num_sampler_gpus: 0
+  num_samplers_per_gpu: 1
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 1
+  num_episodes_per_env: 1
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+memory:
+  num_buffers: 1
+
+seed:
+  learner: 0
+  sampler: 0
+  evaluator: 0

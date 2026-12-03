@@ -70,13 +70,13 @@ pip install omnirl-framework
 The PyPI distribution is named `omnirl-framework`; the Python import package remains `omnirl`. Install the Gymnasium dependency:
 
 ```bash
-pip install "gymnasium>=1.0,<2"
+pip install "gymnasium>=1.3,<2"
 ```
 
-The BipedalWalker and CarRacing examples require the Box2D extra:
+The following command installs the extras for all Gymnasium examples.
 
 ```bash
-pip install "gymnasium[box2d]>=1.0,<2"
+pip install "gymnasium[classic-control,box2d,toy-text,jax,mujoco,atari]>=1.3,<2"
 ```
 
 On Windows, `torch>=2.11.0` is recommended to avoid Gloo initialization errors when training with multiple learners.
@@ -96,13 +96,13 @@ An OmniRL run uses two YAML files:
 
 Parameter templates for all 13 algorithms are in [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms).
 
-All three environment examples use PPO. Each directory contains `ppo.yaml`, `train.yaml`, and `test.yaml`:
+The [Gymnasium examples](examples/gymnasium) use PPO. Each directory contains `ppo.yaml`, `train.yaml`, and `test.yaml`.
 
 | Example directory | Input | Action space | Network |
 | --- | --- | --- | --- |
-| `examples/cartpole/` | State vector | Discrete | MLP |
-| `examples/bipedal_walker/` | State vector | Continuous | MLP |
-| `examples/car_racing/` | RGB image | Continuous | CNN |
+| `examples/gymnasium/classic_control/cartpole/` | State vector | Discrete | MLP |
+| `examples/gymnasium/box2d/bipedal_walker/` | State vector | Continuous | MLP |
+| `examples/gymnasium/box2d/car_racing/` | RGB image | Continuous | CNN |
 
 These files and `run.py` are not included in the PyPI package, so first get the repository:
 
@@ -114,10 +114,10 @@ cd omnirl
 Start a single-machine PPO run on `CartPole-v1`:
 
 ```bash
-python run.py --mode train --runner-config examples/cartpole/train.yaml --agent-config examples/cartpole/ppo.yaml
+python run.py --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-The example uses one CPU learner, one sampler, and one evaluator, with a target of 100 learner updates.
+The example uses one CPU learner, one sampler, and one evaluator, with a target of 391 learner updates.
 
 `run.py` connects to an existing Ray cluster when available; otherwise, it starts a local Ray runtime. For multi-node execution, start the head node:
 
@@ -147,10 +147,10 @@ Each run writes the following artifacts to `runner.ckpt_dir`:
 Set `runner.ckpt_dir` and `runner.eval_model` in the matching `test.yaml`, then run:
 
 ```bash
-python run.py --mode test --runner-config examples/cartpole/test.yaml --agent-config examples/cartpole/ppo.yaml
+python run.py --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-The example loads `agent_100.pth`. If you change the training update target, update `runner.eval_model` accordingly.
+The example loads `agent_391.pth`. If you change the training update target, update `runner.eval_model` accordingly.
 
 The selected environment backend defines the evaluation metrics. The total number of evaluated episodes is `evaluator.num_evaluators * evaluator.num_envs_per_evaluator * evaluator.num_episodes_per_env`.
 

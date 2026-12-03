@@ -1,0 +1,30 @@
+agent:
+  module: omnirl.algorithms.on_policy.ppo
+
+modules:
+  learner:
+    gamma: 0.9
+    lambda_: 0.95
+    ent_coef: 0.0
+    vf_coef: 0.5
+    k_epochs: 10
+    num_minibatches: 16
+    epsilon_clip: 0.2
+    actor_lr: 0.0003
+    critic_lr: 0.001
+    max_grad_norm: 0.5
+    target_kl: 0.02
+
+  memory:
+    batch_size: 1024
+    track_version: true
+
+  network:
+    actor:
+      layer_type: MLP
+      mlp_hidden_dims: [256, 256]
+      log_std_min: -20.0
+      log_std_max: 2.0
+    critic:
+      layer_type: MLP
+      mlp_hidden_dims: [256, 256]

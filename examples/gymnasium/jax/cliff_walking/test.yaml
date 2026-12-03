@@ -1,0 +1,20 @@
+env:
+  module: omnirl.envs.gymnasium
+  id: tabular/CliffWalking-v0
+  one_hot_observation: true
+  max_episode_steps: 200
+  render_mode: null
+
+runner:
+  ckpt_dir: checkpoints/gymnasium/jax/cliff_walking/one_hot
+  eval_model: agent_150.pth
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 1
+  num_episodes_per_env: 1
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+seed:
+  evaluator: 20000

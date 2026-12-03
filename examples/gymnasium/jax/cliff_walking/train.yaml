@@ -1,0 +1,42 @@
+env:
+  module: omnirl.envs.gymnasium
+  id: tabular/CliffWalking-v0
+  one_hot_observation: true
+  max_episode_steps: 200
+  render_mode: null
+
+runner:
+  ckpt_dir: checkpoints/gymnasium/jax/cliff_walking/one_hot
+  save_interval: 60
+  log_interval: 10
+  log_name: log.csv
+  load_checkpoint: true
+
+learner:
+  num_learners: 1
+  max_updates: 150
+  prefetch_depth: 1
+  weight_publish_interval: 1
+  learner_device: cpu
+
+sampler:
+  num_samplers: 1
+  num_envs_per_sampler: 16
+  collection_fragment_length: 64
+  num_sampler_gpus: 0
+  num_samplers_per_gpu: 1
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 1
+  num_episodes_per_env: 1
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+memory:
+  num_buffers: 1
+
+seed:
+  learner: 0
+  sampler: 0
+  evaluator: 10000

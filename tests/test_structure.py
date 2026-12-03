@@ -26,6 +26,8 @@ ALGORITHMS = {
 }
 
 CONFIG_ROOT = Path("examples")
+GYMNASIUM_ROOT = CONFIG_ROOT / "gymnasium"
+CARTPOLE_DIR = GYMNASIUM_ROOT / "classic_control" / "cartpole"
 
 
 class StructureTest(unittest.TestCase):
@@ -48,14 +50,25 @@ class StructureTest(unittest.TestCase):
                 self.assertEqual(config["agent"]["module"], ALGORITHMS[path.stem])
 
     def test_ppo_environment_examples(self):
-        cases = {
-            "cartpole": ("CartPole-v1", "MLP"),
-            "bipedal_walker": ("BipedalWalker-v3", "MLP"),
-            "car_racing": ("CarRacing-v3", "CNN"),
+        expected_counts = {
+            "classic_control": 5,
+            "box2d": 5,
+            "toy_text": 6,
+            "jax": 4,
+            "mujoco": 11,
+            "atari": 104,
         }
-        for name, (env_id, layer_type) in cases.items():
-            with self.subTest(example=name):
-                example_dir = CONFIG_ROOT / name
+        example_dirs = []
+        for category, count in expected_counts.items():
+            root = GYMNASIUM_ROOT / category
+            directories = [path for path in root.iterdir() if path.is_dir()]
+            self.assertGreaterEqual(len(directories), count, category)
+            example_dirs.extend(directories)
+
+        checkpoint_dirs = set()
+        for example_dir in example_dirs:
+            with self.subTest(example=example_dir):
+                category = example_dir.parent.name
                 agent_path = example_dir / "ppo.yaml"
                 train_path = example_dir / "train.yaml"
                 evaluation_path = example_dir / "test.yaml"
@@ -69,12 +82,25 @@ class StructureTest(unittest.TestCase):
                 batch_size = modules["memory"]["batch_size"]
                 fragment_length = train["sampler"]["collection_fragment_length"]
                 self.assertGreaterEqual(batch_size, fragment_length)
+                image_input = category == "atari" or example_dir.name == "car_racing"
+                layer_type = "CNN" if image_input else "MLP"
                 for component in ("actor", "critic"):
                     network = modules["network"][component]
                     self.assertEqual(network["layer_type"], layer_type)
-                self.assertEqual(train["env"]["id"], env_id)
+                env_id = train["env"]["id"]
+                game, version = env_id.split("/")[-1].rsplit("-v", 1)
+                self.assertEqual(game.lower(), example_dir.name.replace("_", ""))
+                if category == "jax":
+                    self.assertIn(env_id.partition("/")[0], {"phys2d", "tabular"})
+                if category == "atari":
+                    self.assertTrue(env_id.startswith("ale_py:ALE/"))
+                if category in {"mujoco", "atari"}:
+                    self.assertEqual(version, "5")
+                self.assertEqual(train["env"]["module"], "omnirl.envs.gymnasium")
                 self.assertEqual(evaluation["env"], train["env"])
                 expected_ckpt_dir = train_runner["ckpt_dir"]
+                self.assertNotIn(expected_ckpt_dir, checkpoint_dirs)
+                checkpoint_dirs.add(expected_ckpt_dir)
                 self.assertEqual(evaluation_runner["ckpt_dir"], expected_ckpt_dir)
                 expected_model = f"agent_{train['learner']['max_updates']}.pth"
                 self.assertEqual(evaluation_runner["eval_model"], expected_model)
@@ -153,7 +179,7 @@ class StructureTest(unittest.TestCase):
                     self.assertLessEqual(seed_fields, allowed_seed_fields)
 
     def test_runner_config_loading(self):
-        example_dir = CONFIG_ROOT / "cartpole"
+        example_dir = CARTPOLE_DIR
 
         with (example_dir / "train.yaml").open("r", encoding="utf-8") as file:
             runner_config = yaml.safe_load(file)
@@ -187,7 +213,7 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(captured_kwargs["agent_config"], agent_config["modules"])
         self.assertEqual(captured_kwargs["num_learners"], 1)
         self.assertEqual(captured_kwargs["num_samplers"], 1)
-        self.assertEqual(captured_kwargs["num_envs_per_sampler"], 4)
+        self.assertEqual(captured_kwargs["num_envs_per_sampler"], 8)
         self.assertEqual(captured_kwargs["collection_fragment_length"], 8)
         self.assertEqual(captured_kwargs["num_evaluators"], 1)
         self.assertEqual(captured_kwargs["num_envs_per_evaluator"], 4)
@@ -203,7 +229,7 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(captured_kwargs["evaluator_seed"], 0)
         expected_learner_config = {
             "num_learners": 1,
-            "max_updates": 100,
+            "max_updates": 391,
             "prefetch_depth": 1,
             "weight_publish_interval": 1,
             "learner_device": "gpu",
@@ -213,7 +239,7 @@ class StructureTest(unittest.TestCase):
     def test_training_entry_saves_run_config(self):
         with patch.dict("os.environ"):
             entry = importlib.import_module("run")
-        example_dir = CONFIG_ROOT / "cartpole"
+        example_dir = CARTPOLE_DIR
         args = Mock(
             mode="train",
             runner_config=example_dir / "train.yaml",
@@ -235,7 +261,7 @@ class StructureTest(unittest.TestCase):
             runner.fit.assert_called_once_with()
 
     def test_evaluation_config_loading(self):
-        config_path = CONFIG_ROOT / "cartpole" / "test.yaml"
+        config_path = CARTPOLE_DIR / "test.yaml"
         runner_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         runner_args = (object(), object(), runner_config, {"modules": {}})
 
@@ -243,7 +269,7 @@ class StructureTest(unittest.TestCase):
             Runner.from_config(*runner_args)
         captured_kwargs = init.call_args.kwargs
 
-        self.assertEqual(captured_kwargs["eval_model"], "agent_100.pth")
+        self.assertEqual(captured_kwargs["eval_model"], "agent_391.pth")
         self.assertNotIn("num_samplers", captured_kwargs)
         self.assertEqual(captured_kwargs["num_evaluators"], 1)
         self.assertEqual(captured_kwargs["num_envs_per_evaluator"], 1)

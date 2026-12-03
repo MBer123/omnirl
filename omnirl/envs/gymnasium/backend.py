@@ -14,11 +14,29 @@ class EnvAdapter(BaseEnv):
     Args:
         env_id: Registered environment ID.
         render_mode: Render mode passed to the environment.
+        one_hot_observation: Encode a bounded scalar integer Box as a one-hot vector.
         **kwargs: Additional options passed to gym.make.
     """
 
-    def __init__(self, env_id: str, render_mode: str | None = None, **kwargs: Any):
+    def __init__(
+        self,
+        env_id: str,
+        render_mode: str | None = None,
+        one_hot_observation: bool = False,
+        **kwargs: Any,
+    ):
         env = gym.make(env_id, render_mode=render_mode, **kwargs)
+
+        # Support integer Box observations used by JAX CliffWalking
+        def to_state_id(obs):
+            return np.asarray(obs).item()
+
+        if one_hot_observation:
+            obs_space = env.observation_space
+            start = int(obs_space.low.item())
+            count = int(obs_space.high.item()) - start + 1
+            categories = spaces.Discrete(count, start=start)
+            env = gym.wrappers.TransformObservation(env, to_state_id, categories)
 
         # Support Discrete and Tuple observations used by FrozenLake and Blackjack
         if isinstance(env.observation_space, (spaces.Discrete, spaces.Tuple)):
