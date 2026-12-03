@@ -1,0 +1,22 @@
+env:
+  module: omnirl.envs.procgen
+  id: procgen:procgen-coinrun-v0
+  distribution_mode: hard
+  eval_start_levels: [0, 1000]
+  eval_num_levels: 100
+  num_stack: 1
+  render_mode: null
+
+runner:
+  ckpt_dir: checkpoints/procgen/coinrun
+  eval_model: agent_512.pth
+
+evaluator:
+  num_evaluators: 1
+  num_envs_per_evaluator: 4
+  num_episodes_per_env: 1
+  num_evaluator_gpus: 0
+  num_evaluators_per_gpu: 1
+
+seed:
+  evaluator: 0
