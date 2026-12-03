@@ -47,8 +47,8 @@ class EvaluationLoop(BaseEvaluationLoop):
 
         while active:
             batch = np.stack([observations[i] for i in active])
-            actions = policy.choose_action(batch)
-            for i, action in zip(active, actions):
+            decision = policy.choose_action(batch)
+            for i, action in zip(active, decision["env_action"]):
                 env = self.envs[i]
 
                 observation, reward, terminated, truncated, _ = env.step(action)

@@ -26,7 +26,7 @@ class Policy(EpsilonGreedyPolicy):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
@@ -42,16 +42,7 @@ class Policy(EpsilonGreedyPolicy):
         # Initialize device
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
 
-        # Initialize parameters
-        self.action_dim = action_dim
-        self.epsilon = epsilon_start
-        self.epsilon_start = epsilon_start
-        self.epsilon_end = epsilon_end
-        self.epsilon_decay = (epsilon_end / epsilon_start) ** (1 / decay_steps)
-        self.random_warmup = random_warmup
-
         # Initialize online network
-        self.version = -1
         network_kwargs = dict(network_kwargs or {})
         layer_type = network_kwargs.pop("layer_type")
         q_net = QuantileQNetwork(
@@ -60,6 +51,14 @@ class Policy(EpsilonGreedyPolicy):
             layer_type=layer_type,
             num_quantiles=num_quantiles,
             network_kwargs=network_kwargs,
+        )
+        super().__init__(
+            action_dim=action_dim,
+            epsilon_start=epsilon_start,
+            epsilon_end=epsilon_end,
+            decay_steps=decay_steps,
+            random_warmup=random_warmup,
+            recurrent=q_net.recurrent,
         )
 
         self.q_eval = q_net.to(self.device)
@@ -74,12 +73,16 @@ class Policy(EpsilonGreedyPolicy):
             self.epsilon = max(self.epsilon_end, new_epsilon)
 
     @torch.no_grad()
-    def choose_action(self, observations):
+    def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
         observations = np.asarray(observations, dtype=np.float32)
         state = torch.as_tensor(observations, device=self.device)
 
-        quantiles = self.q_eval(state)
+        if self.recurrent:
+            quantiles, hidden_states = self.q_eval(state, hidden_states)
+        else:
+            quantiles = self.q_eval(state)
         q_values = quantiles.mean(dim=-1)
 
-        return torch.argmax(q_values, dim=-1).cpu().numpy()
+        action = torch.argmax(q_values, dim=-1)
+        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}

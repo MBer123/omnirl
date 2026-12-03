@@ -23,7 +23,7 @@ class Policy(BasePolicy):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
+        state_dim: int | tuple[int, ...],
         action_dim: int,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
@@ -75,29 +75,44 @@ class Policy(BasePolicy):
             self.version = version
 
     @torch.no_grad()
-    def choose_action(self, observations):
+    def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
         observations = np.asarray(observations, dtype=np.float32)
         state = torch.as_tensor(observations, device=self.device)
 
-        action_mean, _ = self.actor(state)
+        if self.actor.recurrent:
+            (action_mean, _), hidden_states = self.actor(state, hidden_states)
+        else:
+            action_mean, _ = self.actor(state)
         action = torch.tanh(action_mean)
         action = action * self.action_scale + self.action_bias
 
-        return action.cpu().numpy()
+        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
 
     @torch.no_grad()
-    def sample_action(self, observations):
+    def sample_action(self, observations, hidden_states=None):
         """Sample stochastic normalized actions for a batch of observations."""
-        if self.random_warmup and self.version == 0:
+        warmup = self.random_warmup and self.version == 0
+        if self.actor.recurrent or not warmup:
+            observations = np.asarray(observations, dtype=np.float32)
+            state = torch.as_tensor(observations, device=self.device)
+            if self.actor.recurrent:
+                output, hidden_states = self.actor(state, hidden_states)
+            else:
+                output = self.actor(state)
+
+        if warmup:
             scale = self.action_scale.expand(len(observations), -1)
             action = torch.empty_like(scale).uniform_(-1, 1)
         else:
-            observations = np.asarray(observations, dtype=np.float32)
-            state = torch.as_tensor(observations, device=self.device)
-            action_mean, action_log_std = self.actor(state)
+            action_mean, action_log_std = output
             action = torch.tanh(Normal(action_mean, action_log_std.exp()).sample())
 
         env_action = action * self.action_scale + self.action_bias
         action, env_action = action.cpu().numpy(), env_action.cpu().numpy()
-        return {"action": action, "env_action": env_action, "extra_data": {}}
+        return {
+            "action": action,
+            "env_action": env_action,
+            "hidden_states": hidden_states,
+            "extra_data": {},
+        }

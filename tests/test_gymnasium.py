@@ -253,7 +253,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                     (observation, 9.0, True, False, {}),
                 ]
                 policy = Mock()
-                policy.choose_action.return_value = np.array([0])
+                policy.choose_action.return_value = {"env_action": np.array([0])}
                 evaluation = EvaluationLoop(env_builder=lambda: env, seed=10)
 
                 first = evaluation.run(policy, num_episodes_per_env=2)
@@ -311,7 +311,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                         actions = observations[:, 0].astype(np.int64)
                         if is_continuous:
                             actions = np.stack((actions, -actions), axis=-1)
-                        return actions
+                        return {"env_action": actions}
 
                     policy = Mock()
                     policy.choose_action.side_effect = choose_action
