@@ -12,7 +12,7 @@ class EnvAdapter(BaseEnv):
     Build and adapt a Gymnasium environment.
 
     Args:
-        env_id: Registered Gymnasium environment ID.
+        env_id: Registered environment ID.
         render_mode: Render mode passed to the environment.
         **kwargs: Additional options passed to gym.make.
     """

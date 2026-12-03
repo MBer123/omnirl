@@ -12,7 +12,7 @@ class EvaluationLoop(BaseEvaluationLoop):
 
     Args:
         env_builder: Callable that builds a new environment instance.
-        seed: Random seed used for the initial environment reset.
+        seed: Base seed for environment resets. Each environment adds its index.
         num_envs: Number of environments sharing each policy inference batch.
     """
 
