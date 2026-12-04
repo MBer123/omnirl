@@ -104,7 +104,7 @@ python -c "import torch; print(torch.cuda.is_available())"
 | `examples/gymnasium/box2d/bipedal_walker/` | 状态向量 | 连续 | MLP |
 | `examples/gymnasium/box2d/car_racing/` | RGB 图像 | 连续 | CNN |
 
-`run.py` 与这些示例文件不随 PyPI 包安装，运行前先获取仓库：
+安装 `omnirl-framework` 后，可以在任意目录使用 `omnirl` 命令运行自己的 YAML 配置。要运行下面的 CartPole 示例，先从仓库获取示例配置。
 
 ```bash
 git clone https://github.com/MBer123/omnirl.git
@@ -114,18 +114,18 @@ cd omnirl
 在单机上启动 `CartPole-v1` 的 PPO 训练：
 
 ```bash
-python run.py --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
+omnirl --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
 该示例默认使用一个 CPU Learner、一个 Sampler 和一个 Evaluator，执行 391 次参数更新。
 
-如果检测到可用的 Ray 集群，`run.py` 会直接连接；否则会启动本地 Ray 运行时。多节点运行时，先启动 Head 节点：
+OmniRL 会连接已有的 Ray 集群，如果没有可用集群则启动本地 Ray 运行时。多节点运行时，先启动 Head 节点：
 
 ```bash
 ray start --head --port=6379
 ```
 
-让各 Worker 节点加入集群，然后在 Head 节点上启动 `run.py`：
+让各 Worker 节点加入集群，然后在 Head 节点上运行 `omnirl` 命令：
 
 ```bash
 ray start --address=<head-ip>:6379
@@ -147,7 +147,7 @@ ray start --address=<head-ip>:6379
 在对应的 `test.yaml` 中设置 `runner.ckpt_dir` 和 `runner.eval_model`，然后运行：
 
 ```bash
-python run.py --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
+omnirl --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
 示例默认加载 `agent_391.pth`；调整训练更新次数后，请同步修改 `runner.eval_model`。

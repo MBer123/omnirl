@@ -104,7 +104,7 @@ The [Gymnasium examples](examples/gymnasium) use PPO. Each directory contains `p
 | `examples/gymnasium/box2d/bipedal_walker/` | State vector | Continuous | MLP |
 | `examples/gymnasium/box2d/car_racing/` | RGB image | Continuous | CNN |
 
-These files and `run.py` are not included in the PyPI package, so first get the repository:
+Installing `omnirl-framework` provides the `omnirl` command. You can pass your own YAML files from any directory. To use the CartPole example below, get its configuration files from the repository.
 
 ```bash
 git clone https://github.com/MBer123/omnirl.git
@@ -114,18 +114,18 @@ cd omnirl
 Start a single-machine PPO run on `CartPole-v1`:
 
 ```bash
-python run.py --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
+omnirl --mode train --runner-config examples/gymnasium/classic_control/cartpole/train.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
 The example uses one CPU learner, one sampler, and one evaluator, with a target of 391 learner updates.
 
-`run.py` connects to an existing Ray cluster when available; otherwise, it starts a local Ray runtime. For multi-node execution, start the head node:
+OmniRL connects to an existing Ray cluster when available and starts a local Ray runtime otherwise. For multi-node execution, start the head node:
 
 ```bash
 ray start --head --port=6379
 ```
 
-Join each worker, then launch `run.py` from the head node:
+Join each worker, then run the `omnirl` command from the head node:
 
 ```bash
 ray start --address=<head-ip>:6379
@@ -147,7 +147,7 @@ Each run writes the following artifacts to `runner.ckpt_dir`:
 Set `runner.ckpt_dir` and `runner.eval_model` in the matching `test.yaml`, then run:
 
 ```bash
-python run.py --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
+omnirl --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
 The example loads `agent_391.pth`. If you change the training update target, update `runner.eval_model` accordingly.

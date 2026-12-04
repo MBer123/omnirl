@@ -7,6 +7,7 @@ from unittest.mock import DEFAULT, Mock, patch
 
 import yaml
 
+from omnirl import run
 from omnirl.runtime.runner import Runner
 
 ALGORITHMS = {
@@ -236,25 +237,24 @@ class StructureTest(unittest.TestCase):
         }
         self.assertEqual(runner_config["learner"], expected_learner_config)
 
+    @patch.dict("os.environ")
     def test_training_entry_saves_run_config(self):
-        with patch.dict("os.environ"):
-            entry = importlib.import_module("run")
         example_dir = CARTPOLE_DIR
         args = Mock(
             mode="train",
             runner_config=example_dir / "train.yaml",
             agent_config=example_dir / "ppo.yaml",
         )
-        runner_config = entry.load_yaml(args.runner_config)
-        agent_config = entry.load_yaml(args.agent_config)
+        runner_config = run.load_yaml(args.runner_config)
+        agent_config = run.load_yaml(args.agent_config)
         expected_config = {**agent_config, **runner_config}
 
         with tempfile.TemporaryDirectory() as ckpt_dir:
             runner = Mock(spec=["ckpt_path", "fit"])
             runner.ckpt_path = str(Path(ckpt_dir) / "checkpoint.ckpt")
-            with patch.object(entry, "parse_args", return_value=args):
+            with patch.object(run, "parse_args", return_value=args):
                 with patch.object(Runner, "from_config", return_value=runner):
-                    entry.main()
+                    run.main()
             config_path = Path(ckpt_dir) / "run_config.yaml"
             saved_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             self.assertEqual(saved_config, expected_config)

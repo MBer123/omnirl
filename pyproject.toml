@@ -32,6 +32,9 @@ classifiers = [
 ]
 dynamic = ["dependencies"]
 
+[project.scripts]
+omnirl = "omnirl.run:main"
+
 [project.urls]
 Homepage = "https://github.com/MBer123/omnirl"
 Repository = "https://github.com/MBer123/omnirl"
