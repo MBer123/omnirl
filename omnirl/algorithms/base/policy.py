@@ -12,7 +12,7 @@ from omnirl.networks.critics import DeepQNetwork
 class BasePolicy(ABC):
     """Shared policy interface for local collection and evaluation."""
 
-    HiddenType = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    HiddenType = torch.Tensor | tuple[torch.Tensor, ...]
 
     @abstractmethod
     def set_weights(self, weights: dict, version: int | None = None) -> None:
