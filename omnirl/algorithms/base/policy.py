@@ -12,29 +12,19 @@ from omnirl.networks.critics import DeepQNetwork
 class BasePolicy(ABC):
     """Shared policy interface for local collection and evaluation."""
 
-    HiddenType = torch.Tensor | tuple[torch.Tensor, ...]
-
     @abstractmethod
     def set_weights(self, weights: dict, version: int | None = None) -> None:
         """Load learner weights and optionally update the policy version."""
         raise NotImplementedError
 
     @abstractmethod
-    def choose_action(
-        self,
-        observations: ArrayLike,
-        hidden_states: HiddenType | None = None,
-    ) -> dict:
-        """Return deterministic env_action and updated hidden_states."""
+    def choose_action(self, observations: ArrayLike) -> dict:
+        """Return deterministic environment actions in env_action."""
         raise NotImplementedError
 
     @abstractmethod
-    def sample_action(
-        self,
-        observations: ArrayLike,
-        hidden_states: HiddenType | None = None,
-    ) -> dict:
-        """Return action, env_action, extra_data and updated hidden_states."""
+    def sample_action(self, observations: ArrayLike) -> dict:
+        """Return action, env_action and extra_data for a batch of observations."""
         raise NotImplementedError
 
 
