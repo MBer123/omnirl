@@ -1,11 +1,12 @@
 import random
 
 import numpy as np
-import torch
 
 
 def set_global_seed(seed):
     """Ensure reproducibility and consistent results across runs."""
+    import torch
+
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
