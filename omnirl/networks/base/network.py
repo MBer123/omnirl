@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 
 import torch.nn as nn
 
+from omnirl.utils.tree import tree_map
+
 from .core import CNN, LSTM, MLP, ResNet
 
 
@@ -39,6 +41,21 @@ class Network(nn.Module, ABC):
             self.recurrent = True
         else:
             raise ValueError(f"Unsupported layer type: {layer_type}")
+
+    def reset_hidden_states(self, hidden_states, rows=None):
+        """Reset all hidden states or selected rows along the batch axis (dim 1)."""
+        if rows is None:
+            return self.layers.reset_hidden_states(hidden_states)
+
+        selected = tree_map(lambda state: state[:, rows], hidden_states)
+        initial = self.layers.reset_hidden_states(selected)
+
+        def replace_rows(state, value):
+            updated = state.clone()
+            updated[:, rows] = value
+            return updated
+
+        return tree_map(replace_rows, hidden_states, initial)
 
     def _encode(self, state, hidden_states=None):
         if self.recurrent:
