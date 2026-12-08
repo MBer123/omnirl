@@ -4,6 +4,7 @@ from typing import Any
 import numpy as np
 
 from omnirl.envs.base import BaseEvaluationLoop
+from omnirl.utils.tree import tree_map
 
 
 class EvaluationLoop(BaseEvaluationLoop):
@@ -41,14 +42,19 @@ class EvaluationLoop(BaseEvaluationLoop):
         active = [i for i in range(num_envs) if remaining[i]]
         observations = [None] * num_envs
         current_returns = [0.0] * num_envs
+        states = None
         for i in active:
             observation, _ = self.envs[i].reset()
             observations[i] = np.array(observation, copy=True)
 
         while active:
             batch = np.stack([observations[i] for i in active])
-            decision = policy.choose_action(batch)
-            for i, action in zip(active, decision["env_action"]):
+            kwargs = {} if states is None else {"hidden_states": states}
+            decision = policy.choose_action(batch, **kwargs)
+
+            states = decision.get("hidden_states")
+            done_envs = []
+            for row, (i, action) in enumerate(zip(active, decision["env_action"])):
                 env = self.envs[i]
 
                 observation, reward, terminated, truncated, _ = env.step(action)
@@ -59,8 +65,16 @@ class EvaluationLoop(BaseEvaluationLoop):
                     remaining[i] -= 1
                     if remaining[i]:
                         observation, _ = env.reset()
+                        done_envs.append(row)
                 observations[i] = np.array(observation, copy=True)
-            active = [i for i in active if remaining[i]]
+
+            if states is not None and done_envs:
+                states = policy.reset_hidden_states(states, rows=done_envs)
+
+            rows = [row for row, i in enumerate(active) if remaining[i]]
+            if states is not None and len(rows) < len(active):
+                states = tree_map(lambda state: state[:, rows], states)
+            active = [active[row] for row in rows]
 
         returns = np.asarray(episode_returns, dtype=np.float32)
         return {
