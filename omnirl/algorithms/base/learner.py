@@ -6,6 +6,7 @@ import torch
 import torch.distributed as torch_dist
 
 from omnirl.utils.seed import set_global_seed
+from omnirl.utils.tree import tree_map
 
 
 class BaseLearner(ABC):
@@ -112,8 +113,10 @@ class BaseLearner(ABC):
             return {**info, "memory": [info["memory"]]}
 
         merged = {}
-        for key in batches[0]:
-            merged[key] = np.concatenate([batch[key] for batch in batches])
+        for name in batches[0].keys():
+            parts = [batch[name] for batch in batches]
+            merged[name] = tree_map(lambda *arrays: np.concatenate(arrays), *parts)
+
         info = self.learn(merged)
         buffer_infos = []
         start = 0

@@ -125,6 +125,30 @@ class SamplerCollectionTest(unittest.TestCase):
 
 
 class BufferRoutingTest(unittest.TestCase):
+    def test_merge_preserves_nested_fragment_states(self):
+        rewards = np.arange(9, dtype=np.float32).reshape(3, 3)
+        hidden = np.arange(12, dtype=np.float32).reshape(3, 2, 2)
+        steps = np.array([5, 8, 3], dtype=np.int64)
+        batches = []
+        for rows in (slice(0, 2), slice(2, 3)):
+            states = {"memory": (hidden[rows], -hidden[rows]), "steps": steps[rows]}
+            batches.append({"rewards": rewards[rows], "initial_hidden_states": states})
+        learner = Mock()
+        learner.learn.return_value = {"memory": {"scores": rewards[:, 0]}}
+
+        result = BaseLearner.learn_from_batches(learner, *batches)
+
+        merged = learner.learn.call_args.args[0]
+        np.testing.assert_array_equal(merged["rewards"], rewards, strict=True)
+        states = merged["initial_hidden_states"]
+        self.assertIsInstance(states["memory"], tuple)
+        np.testing.assert_array_equal(states["memory"][0], hidden, strict=True)
+        np.testing.assert_array_equal(states["memory"][1], -hidden, strict=True)
+        np.testing.assert_array_equal(states["steps"], steps, strict=True)
+        first, second = result["memory"]
+        np.testing.assert_array_equal(first["scores"], rewards[:2, 0])
+        np.testing.assert_array_equal(second["scores"], rewards[2:, 0])
+
     def test_merged_rows_and_feedback_with_overlapping_indices(self):
         first = {"rewards": np.array([11, 12]), "indices": np.array([0, 1])}
         second = {"rewards": np.array([21]), "indices": np.array([0])}
