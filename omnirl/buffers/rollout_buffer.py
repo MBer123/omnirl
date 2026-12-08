@@ -1,5 +1,7 @@
 import numpy as np
 
+from omnirl.utils.tree import tree_map
+
 from .base.buffer import BaseBuffer
 
 
@@ -51,6 +53,11 @@ class RolloutBuffer(BaseBuffer):
         self.done_memory = np.zeros(chunk_shape, dtype=np.bool_)
         self.extra_data_memory = {}
 
+    def _allocate_field(self, values):
+        """Allocate one row per chunk and preserve the field's remaining dimensions."""
+        shape = (self.max_chunks, *values.shape[1:])
+        return np.zeros(shape, dtype=values.dtype)
+
     def add(self, rollout):
         """Store a rollout with leading [num_envs, unroll_length] dimensions."""
         if self.track_version and rollout["version"] < self.version:
@@ -63,22 +70,25 @@ class RolloutBuffer(BaseBuffer):
         start = self.available_chunks
         end = start + size
 
-        # Initialize extra data storage.
-        extra_data = rollout["extra_data"]
-        if self.collected_chunks == 0:
-            chunk_shape = (self.max_chunks, self.unroll_length)
-            for name, values in extra_data.items():
-                memory = np.empty((*chunk_shape, *values.shape[2:]), dtype=values.dtype)
-                self.extra_data_memory[name] = memory
-
         self.state_memory[start:end] = rollout["states"][:size]
         self.action_memory[start:end] = rollout["action"][:size]
         self.reward_memory[start:end] = rollout["rewards"][:size]
         self.next_state_memory[start:end] = rollout["next_states"][:size]
         self.terminal_memory[start:end] = rollout["terminals"][:size]
         self.done_memory[start:end] = rollout["dones"][:size]
+
+        extra_data = dict(rollout["extra_data"])
+        initial_states = rollout.get("initial_hidden_states")
+        if initial_states is not None:
+            extra_data["initial_hidden_states"] = initial_states
+
+        def store(memory, values):
+            memory[start:end] = values[:size]
+
         for name, values in extra_data.items():
-            self.extra_data_memory[name][start:end] = values[:size]
+            if name not in self.extra_data_memory:
+                self.extra_data_memory[name] = tree_map(self._allocate_field, values)
+            tree_map(store, self.extra_data_memory[name], values)
 
         self.collected_chunks += size
         self.available_chunks = end
@@ -97,7 +107,7 @@ class RolloutBuffer(BaseBuffer):
 
         extra_data = {}
         for name, memory in self.extra_data_memory.items():
-            extra_data[name] = memory[start:end]
+            extra_data[name] = tree_map(lambda array: array[start:end], memory)
 
         batch = {
             "states": self.state_memory[start:end],

@@ -1,10 +1,16 @@
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from textwrap import dedent
 from unittest.mock import Mock
 
 import numpy as np
 
+from omnirl.algorithms.base.policy import StochasticPolicy
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
+from omnirl.envs.base.collection import GymnasiumCollectionLoop
 
 
 def make_rollout(start, count):
@@ -20,6 +26,90 @@ def make_rollout(start, count):
 
 
 class RolloutBufferTest(unittest.TestCase):
+    def test_flat_rollout_does_not_import_torch(self):
+        script = dedent(
+            """
+            import sys
+            import numpy as np
+            from omnirl.buffers.rollout_buffer import RolloutBuffer
+
+            rewards = np.array([[1.0]], dtype=np.float32)
+            states = rewards[..., None]
+            dones = np.array([[False]])
+            rollout = {
+                "states": states,
+                "next_states": states,
+                "action": np.array([[0]]),
+                "rewards": rewards,
+                "dones": dones,
+                "terminals": dones,
+                "version": 0,
+                "extra_data": {"log_probs": -rewards},
+            }
+            memory = RolloutBuffer(1, np.float32, 2, batch_size=1)
+            memory.add(rollout)
+            batch = memory.get_batch(0, 1)
+            np.testing.assert_array_equal(batch["log_probs"], -rewards)
+            assert "torch" not in sys.modules, "Flat rollout loaded PyTorch"
+            """
+        )
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run([sys.executable, "-c", script], cwd=root, check=True)
+
+    def test_collection_stores_lstm_state_at_fragment_start(self):
+        envs = [Mock(), Mock()]
+        for i, env in enumerate(envs):
+            obs = np.array([i + 1], dtype=np.float32)
+            env.reset.return_value = (obs, {})
+            env.step.side_effect = [
+                (obs, 0.0, i == 0 and step == 2, False, {}) for step in range(1, 5)
+            ]
+        collection = GymnasiumCollectionLoop(Mock(side_effect=envs), num_envs=2)
+        network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
+        policy = StochasticPolicy(1, 2, network_kwargs=network)
+        memory_kwargs = {
+            "batch_size": 8,
+            "collection_fragment_length": 2,
+            "track_version": False,
+        }
+        memory = RolloutBuffer(1, np.float32, 2, **memory_kwargs)
+
+        memory.add(collection.run(policy, 2))
+        states = collection.hidden_states
+        expected = tuple(state.transpose(0, 1).numpy().copy() for state in states)
+        memory.add(collection.run(policy, 2))
+
+        first = memory.get_batch(0, 2)["initial_hidden_states"]
+        second = memory.get_batch(1, 2)["initial_hidden_states"]
+        for initial, resumed, state in zip(first, second, expected, strict=True):
+            self.assertEqual(initial.shape, (2, 1, 3))
+            np.testing.assert_array_equal(initial, np.zeros_like(state))
+            np.testing.assert_array_equal(resumed, state)
+            self.assertFalse(state[0].any())
+            self.assertTrue(state[1].any())
+
+    def test_batch_preserves_single_and_nested_initial_hidden_states(self):
+        values = np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+        counts = np.arange(2, dtype=np.int64).reshape(2, 1, 1)
+        for nested in (False, True):
+            with self.subTest(nested=nested):
+                memory = RolloutBuffer(1, np.float32, 2, True, batch_size=2)
+                for i in range(2):
+                    rollout = make_rollout(i, 1)
+                    rollout.update(version=0, dones=rollout["terminals"])
+                    state = values[i : i + 1]
+                    if nested:
+                        state = {"memory": state, "info": {"count": counts[i : i + 1]}}
+                    rollout["initial_hidden_states"] = state
+                    memory.add(rollout)
+
+                stored = memory.get_batch(0, 1)["initial_hidden_states"]
+                if nested:
+                    count = stored["info"]["count"]
+                    np.testing.assert_array_equal(count, counts, strict=True)
+                    stored = stored["memory"]
+                np.testing.assert_array_equal(stored, values, strict=True)
+
     def test_collection_version_across_rounds(self):
         for track_version in (True, False):
             with self.subTest(track_version=track_version):

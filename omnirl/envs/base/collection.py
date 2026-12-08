@@ -4,6 +4,8 @@ from typing import Any
 
 import numpy as np
 
+from omnirl.utils.tree import tree_map
+
 
 class BaseCollectionLoop(ABC):
     """Shared collection interface used by samplers."""
@@ -32,9 +34,16 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
     ):
         self.envs = [env_builder() for _ in range(num_envs)]
         self.observations = []
+        self.hidden_states = None
         for i, env in enumerate(self.envs):
             obs, _ = env.reset(seed=None if seed is None else seed + i)
             self.observations.append(np.array(obs, copy=True))
+
+    @staticmethod
+    def _snapshot_hidden_state(state):
+        """Copy a state tensor to a NumPy array with the environment axis first."""
+        batch_first = state.detach().transpose(0, 1)
+        return batch_first.to(device="cpu", copy=True).numpy()
 
     def run(self, policy, num_steps):
         """Return a rollout with leading [num_envs, num_steps] dimensions."""
@@ -42,10 +51,22 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
         rollouts = [{name: [] for name in fields} for _ in self.envs]
         rollouts = [{**rollout, "extra_data": {}} for rollout in rollouts]
 
-        for _ in range(num_steps):
+        initial_states = None
+        for step in range(num_steps):
             observations = np.asarray(self.observations)
-            decision = policy.sample_action(observations)
+            states = self.hidden_states
+            if step == 0 and states is not None:
+                initial_states = tree_map(self._snapshot_hidden_state, states)
+            kwargs = {} if states is None else {"hidden_states": states}
+            decision = policy.sample_action(observations, **kwargs)
 
+            states = decision.get("hidden_states")
+            if step == 0 and states is not None and initial_states is None:
+                template = tree_map(lambda state: state.detach().clone(), states)
+                initial = policy.reset_hidden_states(template)
+                initial_states = tree_map(self._snapshot_hidden_state, initial)
+
+            done_envs = []
             for i, env in enumerate(self.envs):
                 action = decision["env_action"][i]
                 next_observation, reward, terminated, truncated, _ = env.step(action)
@@ -64,9 +85,14 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
                     rollout["extra_data"].setdefault(name, []).append(value)
 
                 if done:
+                    done_envs.append(i)
                     next_observation, _ = env.reset()
                     next_state = np.array(next_observation, copy=True)
                 self.observations[i] = next_state
+
+            if states is not None and done_envs:
+                states = policy.reset_hidden_states(states, rows=done_envs)
+            self.hidden_states = states
 
         rollout = {}
         for name in fields:
@@ -78,4 +104,6 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
             values = [item["extra_data"][name] for item in rollouts]
             extra_data[name] = np.asarray(values)
         rollout["extra_data"] = extra_data
+        if initial_states is not None:
+            rollout["initial_hidden_states"] = initial_states
         return rollout
