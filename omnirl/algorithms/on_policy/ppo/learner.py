@@ -12,6 +12,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks.actors import StochasticActorNetwork
 from omnirl.networks.critics import ValueCriticNetwork
+from omnirl.utils.tree import tree_map
 
 
 @ray.remote
@@ -137,10 +138,34 @@ class Learner(BaseLearner):
         """Export actor network weights."""
         return self._state_dict(self.actor)
 
-    def _evaluate_action(self, states_tensor, actions_tensor):
+    def _actor_outputs(self, states, dones, initial_states):
+        """Return actor predictions in chunk-major order for all rollout steps."""
+        if not self.actor.recurrent:
+            return self.train_actor(states.flatten(0, 1))
+
+        def to_network_layout(state):
+            tensor = torch.as_tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = None
+        if initial_states is not None:
+            hidden = tree_map(to_network_layout, initial_states)
+        outputs = []
+        for t, observations in enumerate(states.unbind(1)):
+            output, hidden = self.train_actor(observations, hidden)
+            outputs.append(output)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.actor.reset_hidden_states(hidden, rows=rows)
+
+        return tree_map(lambda *steps: torch.stack(steps, 1).flatten(0, 1), *outputs)
+
+    def _evaluate_action(self, output, actions_tensor):
         """Evaluate action log probabilities and entropies under the current policy."""
         if self.is_continuous:
-            action_mean, action_log_std = self.train_actor(states_tensor)
+            action_mean, action_log_std = output
 
             action_std = action_log_std.exp()
             dist = Normal(action_mean, action_std)
@@ -148,34 +173,15 @@ class Learner(BaseLearner):
             dist_entropy = dist.entropy().sum(dim=-1)
             log_probs = dist.log_prob(actions_tensor).sum(dim=-1)
         else:
-            action_logits = self.train_actor(states_tensor)
-
-            dist = Categorical(logits=action_logits)
+            dist = Categorical(logits=output)
 
             dist_entropy = dist.entropy()
             log_probs = dist.log_prob(actions_tensor)
 
-        state_values = self.train_critic(states_tensor)
-
         return {
             "log_probs": log_probs.view(-1),
             "dist_entropy": dist_entropy.view(-1),
-            "state_values": state_values.view(-1),
         }
-
-    @torch.no_grad()
-    def _compute_kl(self, states_tensor, actions_tensor, old_log_probs):
-        """Estimate full-batch KL with sample-weighted averaging across ranks."""
-        results = self._evaluate_action(states_tensor, actions_tensor)
-        log_ratio = results["log_probs"] - old_log_probs
-        kl_sum = (log_ratio.exp() - 1 - log_ratio).sum()
-        count = log_ratio.new_tensor(log_ratio.numel())
-        stats = torch.stack((kl_sum, count))
-
-        if self.is_distributed:
-            torch_dist.all_reduce(stats)
-
-        return (stats[0] / stats[1]).item()
 
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
@@ -193,7 +199,8 @@ class Learner(BaseLearner):
         dones_tensor = dones_tensor.float()
 
         B, T = rewards_tensor.shape
-        loss_scales = self._loss_scales(B * T, self.num_minibatches)
+        batch_shape = (B, T) if self.actor.recurrent else (B * T, 1)
+        loss_scales = self._loss_scales(batch_shape[0], self.num_minibatches)
 
         # Compute GAE
         with torch.no_grad():
@@ -252,23 +259,28 @@ class Learner(BaseLearner):
 
             explained_var = (1 - advantage_var / (return_var + 1e-8)).item()
 
-        flat_states = states_tensor.view(B * T, *states_tensor.shape[2:])
+        states_tensor = flat_states.unflatten(0, batch_shape)
         if self.is_continuous:
-            flat_actions = actions_tensor.view(B * T, -1)
+            actions_tensor = actions_tensor.reshape(*batch_shape, -1)
         else:
-            flat_actions = actions_tensor.reshape(B * T)
-        flat_old_log_probs = log_probs_tensor.reshape(B * T)
-        flat_advantages = advantages.reshape(B * T)
-        flat_returns = returns.reshape(B * T)
+            actions_tensor = actions_tensor.reshape(batch_shape)
+        log_probs_tensor = log_probs_tensor.reshape(batch_shape)
+        advantages = advantages.reshape(batch_shape)
+        returns = returns.reshape(batch_shape)
 
-        N = B * T
+        initial_states = batch.get("initial_hidden_states")
+        if initial_states is not None:
+            func = lambda state: torch.tensor(state, device=self.device)
+            initial_states = tree_map(func, initial_states)
 
+        N = batch_shape[0]
         total_actor_loss = 0.0
         total_critic_loss = 0.0
         total_entropy = 0.0
         total_approx_kl = 0.0
         total_clip_frac = 0.0
-        num_updates = 0
+        num_minibatches = 0
+        early_stop = False
 
         # PPO mini-batch learning loop
         for _ in range(self.k_epochs):
@@ -276,18 +288,25 @@ class Learner(BaseLearner):
             minibatch_indices = torch.tensor_split(indices, len(loss_scales))
 
             for mb_idx, loss_scale in zip(minibatch_indices, loss_scales):
-                mb_states = flat_states[mb_idx]
-                mb_actions = flat_actions[mb_idx]
-                mb_old_log_probs = flat_old_log_probs[mb_idx]
-                mb_advantages = flat_advantages[mb_idx]
-                mb_returns = flat_returns[mb_idx]
+                mb_states = states_tensor[mb_idx]
+                mb_actions = actions_tensor[mb_idx].flatten(0, 1)
+                mb_old_log_probs = log_probs_tensor[mb_idx].flatten()
+                mb_advantages = advantages[mb_idx].flatten()
+                mb_returns = returns[mb_idx].flatten()
+                mb_dones = dones_tensor[mb_idx] if self.actor.recurrent else None
+                mb_initial_states = None
+                if initial_states is not None:
+                    mb_initial_states = tuple(state[mb_idx] for state in initial_states)
 
-                results = self._evaluate_action(mb_states, mb_actions)
+                output = self._actor_outputs(mb_states, mb_dones, mb_initial_states)
+                new_state_values = self.train_critic(mb_states.flatten(0, 1)).view(-1)
+
+                results = self._evaluate_action(output, mb_actions)
                 new_log_probs = results["log_probs"]
                 dist_entropy = results["dist_entropy"]
-                new_state_values = results["state_values"]
 
-                ratios = torch.exp(new_log_probs - mb_old_log_probs)
+                log_ratio = new_log_probs - mb_old_log_probs
+                ratios = torch.exp(log_ratio)
                 ratio_max = 1 + self.epsilon_clip
                 ratio_min = 1 - self.epsilon_clip
                 cliped_ratios = torch.clamp(ratios, ratio_min, ratio_max)
@@ -302,8 +321,26 @@ class Learner(BaseLearner):
                 loss = actor_loss + self.vf_coef * critic_loss
                 loss = loss - self.ent_coef * entropy_loss
 
-                approx_kl = (mb_old_log_probs - new_log_probs).mean()
+                with torch.no_grad():
+                    kl = ratios - 1 - log_ratio
+                    if self.target_kl is not None and self.is_distributed:
+                        stats = torch.stack((kl.sum(), kl.new_tensor(kl.numel())))
+                        torch_dist.all_reduce(stats)
+                        approx_kl = (stats[0] / stats[1]).item()
+                    else:
+                        approx_kl = kl.mean().item()
                 clip_frac = (torch.abs(ratios - 1.0) > self.epsilon_clip).float().mean()
+
+                total_actor_loss += actor_loss.item()
+                total_critic_loss += critic_loss.item()
+                total_entropy += entropy_loss.item()
+                total_approx_kl += approx_kl
+                total_clip_frac += clip_frac.item()
+                num_minibatches += 1
+
+                if self.target_kl is not None and approx_kl > 1.5 * self.target_kl:
+                    early_stop = True
+                    break
 
                 self.actor_optimizer.zero_grad()
                 self.critic_optimizer.zero_grad()
@@ -313,28 +350,19 @@ class Learner(BaseLearner):
                 self.actor_optimizer.step()
                 self.critic_optimizer.step()
 
-                total_actor_loss += actor_loss.item()
-                total_critic_loss += critic_loss.item()
-                total_entropy += entropy_loss.item()
-                total_approx_kl += approx_kl.item()
-                total_clip_frac += clip_frac.item()
-                num_updates += 1
-
-            if self.target_kl is not None:
-                kl = self._compute_kl(flat_states, flat_actions, flat_old_log_probs)
-                if kl > self.target_kl:
-                    break
+            if early_stop:
+                break
 
         # Update model version
         self.version += 1
 
         return {
             "log": {
-                "actor_loss": total_actor_loss / num_updates,
-                "critic_loss": total_critic_loss / num_updates,
-                "entropy": total_entropy / num_updates,
-                "approx_kl": total_approx_kl / num_updates,
-                "clip_frac": total_clip_frac / num_updates,
+                "actor_loss": total_actor_loss / num_minibatches,
+                "critic_loss": total_critic_loss / num_minibatches,
+                "entropy": total_entropy / num_minibatches,
+                "approx_kl": total_approx_kl / num_minibatches,
+                "clip_frac": total_clip_frac / num_minibatches,
                 "explained_var": explained_var,
             },
             "memory": {"version": self.version},
