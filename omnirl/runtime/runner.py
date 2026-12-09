@@ -8,8 +8,7 @@ from types import ModuleType
 
 import ray
 
-from omnirl.utils.file_writer import FileWriter
-from omnirl.utils.logger import setup_logger
+from omnirl.utils import FileWriter, setup_logger
 
 from .evaluator import Evaluator
 from .resources import ResourceAllocator

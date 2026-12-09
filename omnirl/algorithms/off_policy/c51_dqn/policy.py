@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from omnirl.algorithms.base.policy import EpsilonGreedyPolicy
-from omnirl.networks.critics import CategoricalQNetwork
+from omnirl.networks import CategoricalQNetwork
 
 
 class Policy(EpsilonGreedyPolicy):

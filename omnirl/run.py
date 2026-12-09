@@ -40,7 +40,7 @@ def main():
     args = parse_args()
     os.environ.update(THREAD_ENV)
 
-    from omnirl.runtime.runner import Runner
+    from omnirl.runtime import Runner
 
     runner_config = load_yaml(args.runner_config)
     agent_config = load_yaml(args.agent_config)

@@ -5,8 +5,11 @@ import torch
 from numpy.typing import ArrayLike
 from torch.distributions import Categorical, Normal
 
-from omnirl.networks.actors import DeterministicActorNetwork, StochasticActorNetwork
-from omnirl.networks.critics import DeepQNetwork
+from omnirl.networks import (
+    DeepQNetwork,
+    DeterministicActorNetwork,
+    StochasticActorNetwork,
+)
 
 
 class BasePolicy(ABC):

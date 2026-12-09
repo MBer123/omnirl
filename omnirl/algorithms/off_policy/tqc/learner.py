@@ -11,8 +11,7 @@ from torch.distributions import Normal
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
-from omnirl.networks.actors import StochasticActorNetwork
-from omnirl.networks.critics import QuantileCriticNetwork
+from omnirl.networks import QuantileCriticNetwork, StochasticActorNetwork
 
 
 @ray.remote

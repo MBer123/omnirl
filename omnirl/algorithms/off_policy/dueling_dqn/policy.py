@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from omnirl.algorithms.base.policy import EpsilonGreedyPolicy
-from omnirl.networks.critics import DuelingQNetwork
+from omnirl.networks import DuelingQNetwork
 
 
 class Policy(EpsilonGreedyPolicy):

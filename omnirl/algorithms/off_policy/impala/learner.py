@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from omnirl.algorithms.base import ActorCriticLearner
+from omnirl.algorithms.base.learner import ActorCriticLearner
 
 
 @ray.remote

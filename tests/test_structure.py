@@ -8,7 +8,7 @@ from unittest.mock import DEFAULT, Mock, patch
 import yaml
 
 from omnirl import run
-from omnirl.runtime.runner import Runner
+from omnirl.runtime import Runner
 
 ALGORITHMS = {
     "a2c": "omnirl.algorithms.on_policy.a2c",

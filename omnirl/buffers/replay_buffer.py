@@ -1,6 +1,6 @@
 import numpy as np
 
-from .base.buffer import BaseBuffer
+from .base import BaseBuffer
 
 
 class ReplayBuffer(BaseBuffer):

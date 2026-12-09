@@ -3,7 +3,7 @@ import torch
 from torch.distributions import Categorical, Normal
 
 from omnirl.algorithms.base import BasePolicy
-from omnirl.networks.actors import StochasticActorNetwork
+from omnirl.networks import StochasticActorNetwork
 
 
 class Policy(BasePolicy):

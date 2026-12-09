@@ -4,7 +4,7 @@ from typing import Any
 import ray
 import torch
 
-from omnirl.utils.seed import set_global_seed
+from omnirl.utils import set_global_seed
 
 
 @ray.remote

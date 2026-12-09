@@ -4,7 +4,7 @@ from typing import Any
 
 import numpy as np
 
-from omnirl.utils.tree import tree_map
+from omnirl.utils import tree_map
 
 
 class BaseCollectionLoop(ABC):

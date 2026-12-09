@@ -8,7 +8,7 @@ import torch.optim as optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
-from omnirl.networks.critics import QuantileQNetwork
+from omnirl.networks import QuantileQNetwork
 
 
 @ray.remote

@@ -6,7 +6,7 @@ import ray
 from omnirl.algorithms.off_policy import dqn, per_dqn
 from omnirl.algorithms.on_policy import ppo
 from omnirl.envs import gymnasium
-from omnirl.runtime.runner import Runner
+from omnirl.runtime import Runner
 
 
 class IntegrationTest(unittest.TestCase):

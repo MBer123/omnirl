@@ -1,6 +1,6 @@
-"""Abstract interfaces for algorithm learners and policies."""
+"""Base classes for algorithm learners and policies."""
 
-from .learner import ActorCriticLearner, BaseLearner
+from .learner import BaseLearner
 from .policy import BasePolicy
 
-__all__ = ["ActorCriticLearner", "BaseLearner", "BasePolicy"]
+__all__ = ["BaseLearner", "BasePolicy"]

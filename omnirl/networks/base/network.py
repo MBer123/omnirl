@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 
 import torch.nn as nn
 
-from omnirl.utils.tree import tree_map
+from omnirl.utils import tree_map
 
 from .core import CNN, LSTM, MLP, ResNet
 

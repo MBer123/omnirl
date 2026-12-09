@@ -4,8 +4,8 @@ import torch.distributed as torch_dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from omnirl.algorithms.base import ActorCriticLearner
-from omnirl.utils.tree import tree_map
+from omnirl.algorithms.base.learner import ActorCriticLearner
+from omnirl.utils import tree_map
 
 
 @ray.remote

@@ -12,7 +12,7 @@ import torch
 from omnirl.algorithms.base import BaseLearner
 from omnirl.buffers import PrioritizedReplayBuffer, ReplayBuffer, RolloutBuffer
 from omnirl.envs.gymnasium import EvaluationLoop
-from omnirl.runtime.runner import Runner
+from omnirl.runtime import Runner
 from omnirl.runtime.sampler import Sampler
 from omnirl.runtime.weight_store import WeightStore
 

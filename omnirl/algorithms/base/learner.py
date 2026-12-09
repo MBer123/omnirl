@@ -8,10 +8,8 @@ import torch.optim as optim
 from torch.distributions import Categorical, Normal
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from omnirl.networks.actors import StochasticActorNetwork
-from omnirl.networks.critics import ValueCriticNetwork
-from omnirl.utils.seed import set_global_seed
-from omnirl.utils.tree import tree_map
+from omnirl.networks import StochasticActorNetwork, ValueCriticNetwork
+from omnirl.utils import set_global_seed, tree_map
 
 
 class BaseLearner(ABC):

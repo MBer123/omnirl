@@ -1,8 +1,8 @@
 import numpy as np
 
-from omnirl.utils.tree import tree_map
+from omnirl.utils import tree_map
 
-from .base.buffer import BaseBuffer
+from .base import BaseBuffer
 
 
 class RolloutBuffer(BaseBuffer):
