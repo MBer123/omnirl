@@ -4,7 +4,12 @@ from abc import ABC, abstractmethod
 import numpy as np
 import torch
 import torch.distributed as torch_dist
+import torch.optim as optim
+from torch.distributions import Categorical, Normal
+from torch.nn.parallel import DistributedDataParallel as DDP
 
+from omnirl.networks.actors import StochasticActorNetwork
+from omnirl.networks.critics import ValueCriticNetwork
 from omnirl.utils.seed import set_global_seed
 from omnirl.utils.tree import tree_map
 
@@ -144,3 +149,204 @@ class BaseLearner(ABC):
     def load_model(self, model_path: str) -> None:
         """Load policy weights and version from a configured checkpoint filename."""
         raise NotImplementedError
+
+
+class ActorCriticLearner(BaseLearner):
+    """
+    Shared learner for a stochastic actor and a value critic.
+
+    Args:
+        state_dim: Dimension of the environment state space.
+        action_dim: Dimension of the environment action space.
+        is_continuous: Whether the action space is continuous.
+        network_kwargs: Keyword arguments used to build the networks.
+        ckpt_dir: Directory path to save model checkpoints.
+        gamma: Discount factor.
+        ent_coef: Entropy regularization coefficient used to encourage exploration.
+        vf_coef: Coefficient for the critic loss in the total optimization objective.
+        actor_lr: Learning rate for the actor optimizer.
+        critic_lr: Learning rate for the critic optimizer.
+        max_grad_norm: Maximum gradient norm used for gradient clipping.
+        device: Torch device to run the networks on.
+        seed: Random seed used to ensure consistent results across runs.
+        rank: Distributed learner rank.
+        world_size: Total number of distributed learners.
+        master_addr: Master address used to initialize distributed training.
+        master_port: Master port used to initialize distributed training.
+    """
+
+    def __init__(
+        self,
+        state_dim: int | tuple[int, int, int],
+        action_dim: int,
+        is_continuous: bool = False,
+        network_kwargs: dict | None = None,
+        ckpt_dir: str = "checkpoints",
+        gamma: float = 0.99,
+        ent_coef: float = 0.02,
+        vf_coef: float = 0.5,
+        actor_lr: float = 0.0003,
+        critic_lr: float = 0.0003,
+        max_grad_norm: float = 0.5,
+        device: str = "cpu",
+        seed: int | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        master_addr: str = "127.0.0.1",
+        master_port: int = 29500,
+    ):
+        super().__init__(
+            seed=seed,
+            ckpt_dir=ckpt_dir,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            master_addr=master_addr,
+            master_port=master_port,
+        )
+
+        # Initialize parameters
+        self.gamma = gamma
+        self.ent_coef = ent_coef
+        self.vf_coef = vf_coef
+        self.is_continuous = is_continuous
+        self.max_grad_norm = max_grad_norm
+
+        # Initialize actor and critic networks
+        network_kwargs = dict(network_kwargs or {})
+        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
+        actor_layer_type = actor_kwargs.pop("layer_type")
+        critic_layer_type = critic_kwargs.pop("layer_type")
+        log_std_min = actor_kwargs.pop("log_std_min", -20.0)
+        log_std_max = actor_kwargs.pop("log_std_max", 2.0)
+
+        actor = StochasticActorNetwork(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            is_continuous=is_continuous,
+            layer_type=actor_layer_type,
+            log_std_min=log_std_min,
+            log_std_max=log_std_max,
+            network_kwargs=actor_kwargs,
+        )
+        critic = ValueCriticNetwork(
+            state_dim=state_dim,
+            layer_type=critic_layer_type,
+            network_kwargs=critic_kwargs,
+        )
+
+        self.actor = actor.to(self.device)
+        self.critic = critic.to(self.device)
+
+        self.actor.train()
+        self.critic.train()
+
+        if self.is_distributed:
+            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
+            self.train_actor = DDP(self.actor, **ddp_kwargs)
+            self.train_critic = DDP(self.critic, **ddp_kwargs)
+        else:
+            self.train_actor = self.actor
+            self.train_critic = self.critic
+
+        # Initialize optimizer
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=critic_lr)
+
+    def get_weights(self):
+        """Export actor network weights."""
+        return self._state_dict(self.actor)
+
+    def _actor_outputs(self, states, dones, initial_states):
+        """Return actor predictions in chunk-major order for all rollout steps."""
+        if not self.actor.recurrent:
+            return self.train_actor(states.flatten(0, 1))
+
+        def to_network_layout(state):
+            tensor = torch.as_tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = None
+        if initial_states is not None:
+            hidden = tree_map(to_network_layout, initial_states)
+        outputs = []
+        for t, observations in enumerate(states.unbind(1)):
+            output, hidden = self.train_actor(observations, hidden)
+            outputs.append(output)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.actor.reset_hidden_states(hidden, rows=rows)
+
+        return tree_map(lambda *steps: torch.stack(steps, 1).flatten(0, 1), *outputs)
+
+    def _evaluate_action(self, output, actions_tensor):
+        """Evaluate action log probabilities and entropies under the current policy."""
+        if self.is_continuous:
+            action_mean, action_log_std = output
+
+            action_std = action_log_std.exp()
+            dist = Normal(action_mean, action_std)
+
+            dist_entropy = dist.entropy().sum(dim=-1)
+            log_probs = dist.log_prob(actions_tensor).sum(dim=-1)
+        else:
+            dist = Categorical(logits=output)
+
+            dist_entropy = dist.entropy()
+            log_probs = dist.log_prob(actions_tensor)
+
+        return {
+            "log_probs": log_probs.view(-1),
+            "dist_entropy": dist_entropy.view(-1),
+        }
+
+    def save_checkpoint(self):
+        """Save actor, critic and optimizer into checkpoint file."""
+        if self.rank != 0:
+            return
+
+        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
+
+        ckpt = {
+            "actor": self._state_dict(self.actor),
+            "critic": self._state_dict(self.critic),
+            "actor_optimizer": self.actor_optimizer.state_dict(),
+            "critic_optimizer": self.critic_optimizer.state_dict(),
+            "version": self.version,
+        }
+        torch.save(ckpt, path)
+
+        eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
+        torch.save(self._state_dict(self.actor), eval_path)
+
+    def load_checkpoint(self):
+        """Load actor, critic and optimizer from checkpoint file."""
+        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
+        ckpt = torch.load(path, map_location=self.device)
+
+        # Load actor and critic networks
+        self.actor.load_state_dict(ckpt["actor"])
+        self.critic.load_state_dict(ckpt["critic"])
+
+        # Load optimizer state
+        self.actor_optimizer.load_state_dict(ckpt["actor_optimizer"])
+        self.critic_optimizer.load_state_dict(ckpt["critic_optimizer"])
+
+        # Load model version
+        self.version = ckpt["version"]
+
+        return {"version": self.get_version(), "weights": self.get_weights()}
+
+    def load_model(self, model_path):
+        """Load actor from pre-trained model weights."""
+        path = os.path.join(self.ckpt_dir, model_path)
+        state_dict = torch.load(path, map_location=self.device)
+
+        # Load actor network
+        self.actor.load_state_dict(state_dict)
+
+        # Load model version
+        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
