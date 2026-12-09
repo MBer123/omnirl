@@ -169,29 +169,13 @@ class BufferRoutingTest(unittest.TestCase):
 
 
 class RecurrentDQNTest(unittest.TestCase):
-    def test_learn_matches_episode_prefixes_across_resets(self):
-        from omnirl.algorithms.off_policy.dqn import Learner
-
-        learner_class = Learner.__ray_metadata__.modified_class
-        network = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
-        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
-        with (
-            tempfile.TemporaryDirectory() as ckpt_dir,
-            torch.random.fork_rng(devices=[]),
-            patch.multiple(torch, **thread_settings),
-        ):
-            torch.manual_seed(7)
-            learner = learner_class(1, 2, network_kwargs=network, ckpt_dir=ckpt_dir)
-        with torch.no_grad():
-            for parameter in learner.q_target.parameters():
-                parameter.add_(0.3)
-
-        states = torch.tensor([[1.0, -3.0, -2.0], [-4.0, 0.5, 4.0]]).unsqueeze(-1)
-        next_states = torch.tensor([[8.0, -2.0, 3.0], [0.5, -7.0, 5.0]]).unsqueeze(-1)
+    def setUp(self):
+        states = np.array([[1, -3, -2], [-4, 0.5, 4]], dtype=np.float32)
+        next_states = np.array([[8, -2, 3], [0.5, -7, 5]], dtype=np.float32)
         hidden = np.array([[[0.3, -0.7]], [[-0.5, 0.9]]], dtype=np.float32)
-        batch = {
-            "states": states.numpy(),
-            "next_states": next_states.numpy(),
+        self.batch = {
+            "states": states[..., None],
+            "next_states": next_states[..., None],
             "actions": np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int64),
             "rewards": np.array([[0, -1, 2], [1, 2, -1]], dtype=np.float32),
             "terminals": np.array([[False, False, False], [False, True, False]]),
@@ -199,35 +183,52 @@ class RecurrentDQNTest(unittest.TestCase):
             "initial_hidden_states": (hidden, -hidden),
         }
 
-        predictions = []
-        targets = []
-        episode_starts = ((0, 1, 1), (0, 0, 2))
-        for row, starts in enumerate(episode_starts):
-            row_hidden = torch.from_numpy(hidden[row : row + 1])
-            for step, start in enumerate(starts):
-                initial = (row_hidden, -row_hidden) if start == 0 else None
-                prefix = states[row : row + 1, start : step + 1]
-                values, _ = learner.q_eval(prefix, initial)
-                predictions.append(values[0, batch["actions"][row, step]])
-                target = batch["rewards"][row, step].item()
-                if not batch["terminals"][row, step]:
-                    following = next_states[row : row + 1, step : step + 1]
-                    history = torch.cat((prefix, following), dim=1)
-                    with torch.no_grad():
-                        next_values, _ = learner.q_target(history, initial)
-                    target += learner.gamma * next_values.max().item()
-                targets.append(target)
+    def make_learner(self, agent, **kwargs):
+        learner_class = agent.Learner.__ray_metadata__.modified_class
+        network = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            # Double Q's greedy action depends on which network supplies the history.
+            torch.manual_seed(947)
+            options = dict(network_kwargs=network, ckpt_dir=ckpt_dir, **kwargs)
+            learner = learner_class(1, 2, **options)
+        with torch.no_grad():
+            for parameter in learner.q_target.parameters():
+                parameter.add_(0.8)
+        return learner
 
-        predicted = torch.stack(predictions)
-        expected_targets = torch.tensor(targets)
-        expected_loss = torch.nn.functional.smooth_l1_loss(predicted, expected_targets)
+    def episode_outputs(self, network, successor=False):
+        states = torch.from_numpy(self.batch["states"])
+        next_states = torch.from_numpy(self.batch["next_states"])
+        outputs = []
+        for row, starts in enumerate(((0, 1, 1), (0, 0, 2))):
+            for step, start in enumerate(starts):
+                initial = None
+                if start == 0:
+                    initial = tuple(
+                        torch.from_numpy(state[row : row + 1])
+                        for state in self.batch["initial_hidden_states"]
+                    )
+                prefix = states[row : row + 1, start : step + 1]
+                if successor:
+                    following = next_states[row : row + 1, step : step + 1]
+                    prefix = torch.cat((prefix, following), dim=1)
+                values, _ = network(prefix, initial)
+                outputs.append(values[0])
+        return torch.stack(outputs)
+
+    def check_update(self, learner, expected_loss):
         weight = learner.q_eval.layers.lstm.weight_hh_l0
         expected_gradient = torch.autograd.grad(expected_loss, weight)[0]
         old_weight = weight.detach().clone()
         target_weight = learner.q_target.layers.lstm.weight_hh_l0
         old_target = target_weight.detach().clone()
 
-        result = learner.learn(batch)
+        result = learner.learn(self.batch)
 
         self.assertAlmostEqual(result["log"]["loss"], expected_loss.item(), places=6)
         self.assertEqual(result["trained_samples"], 6)
@@ -235,6 +236,93 @@ class RecurrentDQNTest(unittest.TestCase):
         torch.testing.assert_close(weight.grad, expected_gradient)
         self.assertFalse(torch.equal(weight, old_weight))
         torch.testing.assert_close(target_weight, old_target.lerp(weight, learner.tau))
+        return result["memory"]
+
+    def test_learn_matches_episode_prefixes_across_resets(self):
+        from omnirl.algorithms.off_policy import ddqn, dqn, dueling_dqn, per_dqn
+
+        batch = self.batch
+        for agent in (dqn, ddqn, dueling_dqn, per_dqn):
+            with self.subTest(agent=agent.__name__):
+                learner = self.make_learner(agent)
+                with torch.no_grad():
+                    next_values = self.episode_outputs(learner.q_target, successor=True)
+                    next_actions = next_values.argmax(dim=-1)
+                    if agent is not dqn:
+                        online = self.episode_outputs(learner.q_eval, successor=True)
+                        next_actions = online.argmax(dim=-1)
+                    successors = next_values[torch.arange(6), next_actions]
+                    terminals = torch.from_numpy(batch["terminals"].flatten())
+                    rewards = torch.from_numpy(batch["rewards"].flatten())
+                    successors = successors.masked_fill(terminals, 0)
+                    targets = rewards + learner.gamma * successors
+
+                predictions = self.episode_outputs(learner.q_eval)
+                predictions = predictions[torch.arange(6), batch["actions"].flatten()]
+                losses = torch.nn.functional.smooth_l1_loss(
+                    predictions, targets, reduction="none"
+                )
+                if agent is per_dqn:
+                    batch["weights"] = np.array([1.0, 0.25], dtype=np.float32)
+                    batch["indices"] = np.array([0, 1])
+                    batch["generations"] = np.ones(2, dtype=np.int64)
+                    weights = torch.from_numpy(batch["weights"])
+                    losses = losses.view(2, 3) * weights[:, None]
+                feedback = self.check_update(learner, losses.mean())
+                if agent is per_dqn:
+                    errors = (targets - predictions).detach().numpy().reshape(2, 3)
+                    np.testing.assert_allclose(feedback["td_errors"], errors, atol=1e-6)
+                    memory_class = agent.Memory.__ray_metadata__.modified_class
+                    memory = memory_class(
+                        1, np.float32, 2, max_size=6, collection_fragment_length=3
+                    )
+                    memory.add({**batch, "action": batch["actions"], "extra_data": {}})
+                    memory.on_learn([feedback])
+                    priorities = np.abs(errors).max(axis=1) + 1e-6
+                    np.testing.assert_allclose(memory.priority_memory, priorities)
+
+    def test_distributional_losses_match_episode_prefixes(self):
+        from omnirl.algorithms.off_policy import c51_dqn, qr_dqn
+
+        cases = (
+            (c51_dqn, {"num_atoms": 5, "v_min": -2, "v_max": 2}),
+            (qr_dqn, {"num_quantiles": 4}),
+        )
+        batch = self.batch
+        rows = torch.arange(6)
+        actions = batch["actions"].flatten()
+        rewards = torch.from_numpy(batch["rewards"].flatten())
+        terminals = torch.from_numpy(batch["terminals"].flatten())
+        for agent, options in cases:
+            with self.subTest(agent=agent.__name__):
+                learner = self.make_learner(agent, **options)
+                current = self.episode_outputs(learner.q_eval)[rows, actions]
+                discounts = learner.gamma * (~terminals).float()
+                with torch.no_grad():
+                    following = self.episode_outputs(learner.q_target, successor=True)
+                if agent is c51_dqn:
+                    probabilities = following.softmax(dim=-1)
+                    values = (probabilities * learner.support).sum(dim=-1)
+                    distribution = probabilities[rows, values.argmax(dim=-1)]
+                    atoms = rewards[:, None] + discounts[:, None] * learner.support
+                    atoms = atoms.clamp(learner.v_min, learner.v_max)
+                    distances = (atoms[..., None] - learner.support).abs()
+                    weights = (1 - distances / learner.delta_z).clamp_min(0)
+                    targets = (distribution[..., None] * weights).sum(dim=1)
+                    expected_loss = -(targets * current.log_softmax(-1)).sum(-1).mean()
+                else:
+                    values = following.mean(dim=-1)
+                    quantiles = following[rows, values.argmax(dim=-1)]
+                    targets = rewards[:, None] + discounts[:, None] * quantiles
+                    errors = targets[:, None, :] - current[:, :, None]
+                    huber = torch.nn.functional.smooth_l1_loss(
+                        errors, torch.zeros_like(errors), reduction="none"
+                    )
+                    count = learner.num_quantiles
+                    taus = (torch.arange(count) + 0.5) / count
+                    weights = (taus[:, None] - (errors < 0).float()).abs()
+                    expected_loss = (weights * huber).sum(dim=-1).mean()
+                self.check_update(learner, expected_loss)
 
 
 class RuntimeTest(unittest.TestCase):

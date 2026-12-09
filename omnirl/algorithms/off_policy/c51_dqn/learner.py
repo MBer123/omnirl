@@ -10,6 +10,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks import CategoricalQNetwork
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -141,6 +142,33 @@ class Learner(BaseLearner):
 
         return proj_dist
 
+    def _sequence_q_values(self, states, next_states, dones, initial_states):
+        """Evaluate current and successor observations along each fragment's history."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
+        predictions = []
+        successors = []
+        for t, observations in enumerate(states.unbind(1)):
+            values, hidden = self.train_q_eval(observations, hidden)
+            predictions.append(values)
+            with torch.no_grad():
+                _, target = self.q_target(observations, target)
+                next_values, _ = self.q_target(next_states[:, t], target)
+                successors.append(next_values)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.q_eval.reset_hidden_states(hidden, rows)
+                    target = self.q_target.reset_hidden_states(target, rows)
+
+        return torch.stack(predictions, dim=1), torch.stack(successors, dim=1)
+
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         states_tensor = torch.tensor(batch["states"], device=self.device)
@@ -152,13 +180,30 @@ class Learner(BaseLearner):
         states_tensor = states_tensor.float()
         next_states_tensor = next_states_tensor.float()
 
-        batch_size = rewards_tensor.shape[0]
+        if self.q_eval.recurrent:
+            dones = torch.tensor(batch["dones"], device=self.device)
+            q_logits, next_q_logits = self._sequence_q_values(
+                states=states_tensor,
+                next_states=next_states_tensor,
+                dones=dones,
+                initial_states=batch["initial_hidden_states"],
+            )
+            q_logits = q_logits.flatten(0, 1)
+            next_q_logits = next_q_logits.flatten(0, 1)
+            actions_tensor = actions_tensor.flatten()
+            rewards_tensor = rewards_tensor.flatten()
+            terminals_tensor = terminals_tensor.flatten()
+        else:
+            with torch.no_grad():
+                next_q_logits = self.q_target(next_states_tensor)
+            q_logits = self.train_q_eval(states_tensor)
+
+        batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
         batch_indices = torch.arange(batch_size, device=self.device)
 
         with torch.no_grad():
             # Compute target distribution using the target network
-            next_q_logits = self.q_target(next_states_tensor)
             next_q_probabilities = F.softmax(next_q_logits, dim=-1)
 
             # Greedy action by expectation over support
@@ -173,7 +218,6 @@ class Learner(BaseLearner):
             target_dist = self._projection(next_dist, rewards_tensor, terminals_tensor)
 
         # Online network logits for current states
-        q_logits = self.train_q_eval(states_tensor)
         action_logits = q_logits[batch_indices, actions_tensor]
         action_log_probs = F.log_softmax(action_logits, dim=-1)
 

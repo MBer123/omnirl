@@ -10,6 +10,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks import DuelingQNetwork
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -106,6 +107,37 @@ class Learner(BaseLearner):
         """Export online network weights."""
         return self._state_dict(self.q_eval)
 
+    def _sequence_q_values(self, states, next_states, dones, initial_states):
+        """Evaluate current and successor observations along each fragment's history."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
+        predictions = []
+        successors = []
+        for t, observations in enumerate(states.unbind(1)):
+            values, hidden = self.train_q_eval(observations, hidden)
+            predictions.append(values)
+            with torch.no_grad():
+                _, target = self.q_target(observations, target)
+                following = next_states[:, t]
+                online_values, _ = self.q_eval(following, hidden)
+                next_actions = online_values.argmax(dim=-1, keepdim=True)
+                next_values, _ = self.q_target(following, target)
+                q_next_ddqn = next_values.gather(-1, next_actions).squeeze(-1)
+                successors.append(q_next_ddqn)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.q_eval.reset_hidden_states(hidden, rows)
+                    target = self.q_target.reset_hidden_states(target, rows)
+
+        return torch.stack(predictions, dim=1), torch.stack(successors, dim=1)
+
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         states_tensor = torch.tensor(batch["states"], device=self.device)
@@ -117,20 +149,32 @@ class Learner(BaseLearner):
         states_tensor = states_tensor.float()
         next_states_tensor = next_states_tensor.float()
 
-        batch_size = rewards_tensor.shape[0]
+        batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
+
+        if self.q_eval.recurrent:
+            dones = torch.tensor(batch["dones"], device=self.device)
+            q_pred, q_next_ddqn = self._sequence_q_values(
+                states=states_tensor,
+                next_states=next_states_tensor,
+                dones=dones,
+                initial_states=batch["initial_hidden_states"],
+            )
+        else:
+            with torch.no_grad():
+                online_values = self.q_eval(next_states_tensor)
+                next_actions = online_values.argmax(dim=-1, keepdim=True)
+                next_q_values = self.q_target(next_states_tensor)
+                q_next_ddqn = next_q_values.gather(-1, next_actions).squeeze(-1)
+            q_pred = self.train_q_eval(states_tensor)
 
         with torch.no_grad():
             # Compute target values using the target network
-            next_actions = self.q_eval(next_states_tensor).argmax(dim=-1)
-            next_q_values = self.q_target(next_states_tensor)
-            q_next_ddqn = next_q_values.gather(1, next_actions[:, None]).squeeze(1)
             q_next_ddqn[terminals_tensor] = 0.0
             target = rewards_tensor + self.gamma * q_next_ddqn
 
         # Q(s, a) predicted by online network
-        q_pred = self.train_q_eval(states_tensor)
-        q_pred = q_pred.gather(1, actions_tensor[:, None]).squeeze(1)
+        q_pred = q_pred.gather(-1, actions_tensor[..., None]).squeeze(-1)
 
         # Huber loss
         loss = F.smooth_l1_loss(q_pred, target)

@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import gymnasium as gym
 import numpy as np
 
-from omnirl.algorithms.base.policy import DQNPolicy
+from omnirl.algorithms.off_policy import c51_dqn, dqn, dueling_dqn, qr_dqn
 from omnirl.envs.gymnasium import CollectionLoop, EvaluationLoop
 from omnirl.envs.gymnasium import EnvAdapter, EnvProvider
 
@@ -82,22 +82,24 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         envs = [gym.make("CartPole-v1", max_episode_steps=limit) for limit in (1, 3)]
         for env in envs:
             self.addCleanup(env.close)
-        collection = CollectionLoop(Mock(side_effect=envs), seed=10, num_envs=2)
         network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
-        policy = DQNPolicy(state_dim=4, action_dim=2, network_kwargs=network)
+        for agent in (dqn, dueling_dqn, c51_dqn, qr_dqn):
+            with self.subTest(agent=agent.__name__):
+                collection = CollectionLoop(Mock(side_effect=envs), seed=10, num_envs=2)
+                policy = agent.Policy(state_dim=4, action_dim=2, network_kwargs=network)
 
-        first = collection.run(policy, num_steps=1)
-        second = collection.run(policy, num_steps=1)
+                first = collection.run(policy, num_steps=1)
+                second = collection.run(policy, num_steps=1)
 
-        np.testing.assert_array_equal(first["dones"], [[True], [False]])
-        expected = policy.choose_action(first["states"][:, 0])["hidden_states"]
-        for index, state in enumerate(expected):
-            initial = first["initial_hidden_states"][index]
-            carried = second["initial_hidden_states"][index]
-            self.assertEqual(initial.shape, (2, 1, 3))
-            np.testing.assert_array_equal(initial, 0)
-            np.testing.assert_array_equal(carried[0], 0)
-            np.testing.assert_array_equal(carried[1], state[:, 1].numpy())
+                np.testing.assert_array_equal(first["dones"], [[True], [False]])
+                decision = policy.choose_action(first["states"][:, 0])
+                for index, state in enumerate(decision["hidden_states"]):
+                    initial = first["initial_hidden_states"][index]
+                    carried = second["initial_hidden_states"][index]
+                    self.assertEqual(initial.shape, (2, 1, 3))
+                    np.testing.assert_array_equal(initial, 0)
+                    np.testing.assert_array_equal(carried[0], 0)
+                    np.testing.assert_array_equal(carried[1], state[:, 1].numpy())
 
     def test_collection_preserves_reused_observations_across_resets_and_runs(self):
         frame = np.zeros((2, 3, 1), dtype=np.uint8)
