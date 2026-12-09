@@ -206,6 +206,45 @@ class DQNLearner(BaseLearner):
         """Export online network weights."""
         return self._state_dict(self.q_eval)
 
+    def _target_q_values(self, observations, _hidden, target):
+        """Return the target network's successor outputs for all actions."""
+        next_values, _ = self.q_target(observations, target)
+        return next_values
+
+    def _double_q_values(self, observations, hidden, target):
+        """Return the target value of the online network's greedy successor action."""
+        online_values, _ = self.q_eval(observations, hidden)
+        next_actions = online_values.argmax(dim=-1, keepdim=True)
+        next_values, _ = self.q_target(observations, target)
+        return next_values.gather(-1, next_actions).squeeze(-1)
+
+    def _sequence_q_values(self, states, next_states, dones, initial_states, next_q_fn):
+        """Evaluate each fragment using the supplied successor value calculation."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
+        predictions = []
+        successors = []
+        for t, observations in enumerate(states.unbind(1)):
+            values, hidden = self.train_q_eval(observations, hidden)
+            predictions.append(values)
+            with torch.no_grad():
+                _, target = self.q_target(observations, target)
+                next_values = next_q_fn(next_states[:, t], hidden, target)
+                successors.append(next_values)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.q_eval.reset_hidden_states(hidden, rows)
+                    target = self.q_target.reset_hidden_states(target, rows)
+
+        return torch.stack(predictions, dim=1), torch.stack(successors, dim=1)
+
     def save_checkpoint(self):
         """Save q_eval, q_target, and optimizer into checkpoint file."""
         if self.rank != 0:

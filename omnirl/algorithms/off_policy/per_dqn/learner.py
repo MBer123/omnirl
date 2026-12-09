@@ -9,7 +9,6 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base.learner import DQNLearner
 from omnirl.networks import DeepQNetwork
-from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -92,37 +91,6 @@ class Learner(DQNLearner):
         # Initialize optimizer
         self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
 
-    def _sequence_q_values(self, states, next_states, dones, initial_states):
-        """Evaluate current and successor observations along each fragment's history."""
-
-        def to_network_layout(state):
-            tensor = torch.tensor(state, device=self.device)
-            return tensor.transpose(0, 1).contiguous()
-
-        hidden = tree_map(to_network_layout, initial_states)
-        target = hidden
-        predictions = []
-        successors = []
-        for t, observations in enumerate(states.unbind(1)):
-            values, hidden = self.train_q_eval(observations, hidden)
-            predictions.append(values)
-            with torch.no_grad():
-                _, target = self.q_target(observations, target)
-                following = next_states[:, t]
-                online_values, _ = self.q_eval(following, hidden)
-                next_actions = online_values.argmax(dim=-1, keepdim=True)
-                next_values, _ = self.q_target(following, target)
-                q_next_ddqn = next_values.gather(-1, next_actions).squeeze(-1)
-                successors.append(q_next_ddqn)
-
-            if t + 1 < states.size(1):
-                rows = dones[:, t].nonzero().flatten()
-                if rows.numel():
-                    hidden = self.q_eval.reset_hidden_states(hidden, rows)
-                    target = self.q_target.reset_hidden_states(target, rows)
-
-        return torch.stack(predictions, dim=1), torch.stack(successors, dim=1)
-
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         states_tensor = torch.tensor(batch["states"], device=self.device)
@@ -145,6 +113,7 @@ class Learner(DQNLearner):
                 next_states=next_states_tensor,
                 dones=dones,
                 initial_states=batch["initial_hidden_states"],
+                next_q_fn=self._double_q_values,
             )
         else:
             with torch.no_grad():
