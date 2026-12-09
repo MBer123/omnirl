@@ -149,6 +149,110 @@ class BaseLearner(ABC):
         raise NotImplementedError
 
 
+class DQNLearner(BaseLearner):
+    """
+    Initialize the shared training parameters for DQN learners.
+
+    Args:
+        ckpt_dir: Directory path to save model checkpoints.
+        gamma: Discount factor.
+        tau: Weight given to online network parameters in each target update.
+        max_grad_norm: Maximum gradient norm used for clipping.
+        device: Torch device to run the networks on.
+        seed: Random seed used to ensure consistent results across runs.
+        rank: Distributed learner rank.
+        world_size: Total number of distributed learners.
+        master_addr: Master address used to initialize distributed training.
+        master_port: Master port used to initialize distributed training.
+    """
+
+    def __init__(
+        self,
+        ckpt_dir: str = "checkpoints",
+        gamma: float = 0.99,
+        tau: float = 0.005,
+        max_grad_norm: float = 10.0,
+        device: str = "cpu",
+        seed: int | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        master_addr: str = "127.0.0.1",
+        master_port: int = 29500,
+    ):
+        super().__init__(
+            seed=seed,
+            ckpt_dir=ckpt_dir,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            master_addr=master_addr,
+            master_port=master_port,
+        )
+
+        # Initialize parameters
+        self.gamma = gamma
+        self.tau = tau
+        self.max_grad_norm = max_grad_norm
+
+    def _update_network_parameters(self, source_net, target_net):
+        """Soft-update target network parameters from online network parameters."""
+        with torch.no_grad():
+            zip_params = zip(source_net.parameters(), target_net.parameters())
+            for source_params, target_params in zip_params:
+                params = self.tau * source_params + (1 - self.tau) * target_params
+                target_params.data.copy_(params)
+
+    def get_weights(self):
+        """Export online network weights."""
+        return self._state_dict(self.q_eval)
+
+    def save_checkpoint(self):
+        """Save q_eval, q_target, and optimizer into checkpoint file."""
+        if self.rank != 0:
+            return
+
+        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
+
+        ckpt = {
+            "q_eval": self._state_dict(self.q_eval),
+            "q_target": self._state_dict(self.q_target),
+            "optimizer": self.optimizer.state_dict(),
+            "version": self.version,
+        }
+        torch.save(ckpt, path)
+
+        eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
+        torch.save(self._state_dict(self.q_eval), eval_path)
+
+    def load_checkpoint(self):
+        """Load q_eval, q_target, and optimizer from checkpoint file."""
+        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
+        ckpt = torch.load(path, map_location=self.device)
+
+        # Load both online and target network
+        self.q_eval.load_state_dict(ckpt["q_eval"])
+        self.q_target.load_state_dict(ckpt["q_target"])
+
+        # Load optimizer state
+        self.optimizer.load_state_dict(ckpt["optimizer"])
+
+        # Load model version
+        self.version = ckpt["version"]
+
+        return {"version": self.get_version(), "weights": self.get_weights()}
+
+    def load_model(self, model_path):
+        """Load q_eval from pre-trained model weights."""
+        path = os.path.join(self.ckpt_dir, model_path)
+        state_dict = torch.load(path, map_location=self.device)
+
+        # Load online network
+        self.q_eval.load_state_dict(state_dict)
+
+        # Load model version
+        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
+
+
 class ActorCriticLearner(BaseLearner):
     """
     Shared learner for a stochastic actor and a value critic.

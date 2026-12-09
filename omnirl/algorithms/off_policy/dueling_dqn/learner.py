@@ -1,5 +1,4 @@
 import copy
-import os
 
 import ray
 import torch
@@ -8,13 +7,13 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from omnirl.algorithms.base import BaseLearner
+from omnirl.algorithms.base.learner import DQNLearner
 from omnirl.networks import DuelingQNetwork
 from omnirl.utils import tree_map
 
 
 @ray.remote
-class Learner(BaseLearner):
+class Learner(DQNLearner):
     """
     Dueling DQN learner agent.
 
@@ -57,17 +56,15 @@ class Learner(BaseLearner):
         super().__init__(
             seed=seed,
             ckpt_dir=ckpt_dir,
+            gamma=gamma,
+            tau=tau,
+            max_grad_norm=max_grad_norm,
             device=device,
             rank=rank,
             world_size=world_size,
             master_addr=master_addr,
             master_port=master_port,
         )
-
-        # Initialize parameters
-        self.gamma = gamma
-        self.tau = tau
-        self.max_grad_norm = max_grad_norm
 
         # Initialize online network and target network
         network_kwargs = dict(network_kwargs or {})
@@ -94,18 +91,6 @@ class Learner(BaseLearner):
 
         # Initialize optimizer
         self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
-
-    def _update_network_parameters(self, source_net, target_net):
-        """Soft-update target network parameters from online network parameters."""
-        with torch.no_grad():
-            zip_params = zip(source_net.parameters(), target_net.parameters())
-            for source_params, target_params in zip_params:
-                params = self.tau * source_params + (1 - self.tau) * target_params
-                target_params.data.copy_(params)
-
-    def get_weights(self):
-        """Export online network weights."""
-        return self._state_dict(self.q_eval)
 
     def _sequence_q_values(self, states, next_states, dones, initial_states):
         """Evaluate current and successor observations along each fragment's history."""
@@ -197,49 +182,3 @@ class Learner(BaseLearner):
             "version": self.get_version(),
             "trained_samples": int(batch_size),
         }
-
-    def save_checkpoint(self):
-        """Save q_eval, q_target, and optimizer into checkpoint file."""
-        if self.rank != 0:
-            return
-
-        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
-
-        ckpt = {
-            "q_eval": self._state_dict(self.q_eval),
-            "q_target": self._state_dict(self.q_target),
-            "optimizer": self.optimizer.state_dict(),
-            "version": self.version,
-        }
-        torch.save(ckpt, path)
-
-        eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
-        torch.save(self._state_dict(self.q_eval), eval_path)
-
-    def load_checkpoint(self):
-        """Load q_eval, q_target, and optimizer from checkpoint file."""
-        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
-        ckpt = torch.load(path, map_location=self.device)
-
-        # Load both online and target network
-        self.q_eval.load_state_dict(ckpt["q_eval"])
-        self.q_target.load_state_dict(ckpt["q_target"])
-
-        # Load optimizer state
-        self.optimizer.load_state_dict(ckpt["optimizer"])
-
-        # Load model version
-        self.version = ckpt["version"]
-
-        return {"version": self.get_version(), "weights": self.get_weights()}
-
-    def load_model(self, model_path):
-        """Load q_eval from pre-trained model weights."""
-        path = os.path.join(self.ckpt_dir, model_path)
-        state_dict = torch.load(path, map_location=self.device)
-
-        # Load online network
-        self.q_eval.load_state_dict(state_dict)
-
-        # Load model version
-        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
