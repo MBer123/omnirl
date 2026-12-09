@@ -64,6 +64,10 @@ class Policy(EpsilonGreedyPolicy):
         self.q_eval = q_net.to(self.device)
         self.q_eval.eval()
 
+    def reset_hidden_states(self, states, rows=None):
+        """Reset the Q-network's hidden states for all or selected batch entries."""
+        return self.q_eval.reset_hidden_states(states, rows=rows)
+
     def set_weights(self, weights, version=None):
         """Load external network weights into the online Q-network."""
         self.q_eval.load_state_dict(weights)
