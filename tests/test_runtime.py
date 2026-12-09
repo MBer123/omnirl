@@ -168,6 +168,75 @@ class BufferRoutingTest(unittest.TestCase):
         self.assertEqual((first_info["version"], second_info["version"]), (7, 7))
 
 
+class RecurrentDQNTest(unittest.TestCase):
+    def test_learn_matches_episode_prefixes_across_resets(self):
+        from omnirl.algorithms.off_policy.dqn import Learner
+
+        learner_class = Learner.__ray_metadata__.modified_class
+        network = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            torch.manual_seed(7)
+            learner = learner_class(1, 2, network_kwargs=network, ckpt_dir=ckpt_dir)
+        with torch.no_grad():
+            for parameter in learner.q_target.parameters():
+                parameter.add_(0.3)
+
+        states = torch.tensor([[1.0, -3.0, -2.0], [-4.0, 0.5, 4.0]]).unsqueeze(-1)
+        next_states = torch.tensor([[8.0, -2.0, 3.0], [0.5, -7.0, 5.0]]).unsqueeze(-1)
+        hidden = np.array([[[0.3, -0.7]], [[-0.5, 0.9]]], dtype=np.float32)
+        batch = {
+            "states": states.numpy(),
+            "next_states": next_states.numpy(),
+            "actions": np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int64),
+            "rewards": np.array([[0, -1, 2], [1, 2, -1]], dtype=np.float32),
+            "terminals": np.array([[False, False, False], [False, True, False]]),
+            "dones": np.array([[True, False, False], [False, True, False]]),
+            "initial_hidden_states": (hidden, -hidden),
+        }
+
+        predictions = []
+        targets = []
+        episode_starts = ((0, 1, 1), (0, 0, 2))
+        for row, starts in enumerate(episode_starts):
+            row_hidden = torch.from_numpy(hidden[row : row + 1])
+            for step, start in enumerate(starts):
+                initial = (row_hidden, -row_hidden) if start == 0 else None
+                prefix = states[row : row + 1, start : step + 1]
+                values, _ = learner.q_eval(prefix, initial)
+                predictions.append(values[0, batch["actions"][row, step]])
+                target = batch["rewards"][row, step].item()
+                if not batch["terminals"][row, step]:
+                    following = next_states[row : row + 1, step : step + 1]
+                    history = torch.cat((prefix, following), dim=1)
+                    with torch.no_grad():
+                        next_values, _ = learner.q_target(history, initial)
+                    target += learner.gamma * next_values.max().item()
+                targets.append(target)
+
+        predicted = torch.stack(predictions)
+        expected_targets = torch.tensor(targets)
+        expected_loss = torch.nn.functional.smooth_l1_loss(predicted, expected_targets)
+        weight = learner.q_eval.layers.lstm.weight_hh_l0
+        expected_gradient = torch.autograd.grad(expected_loss, weight)[0]
+        old_weight = weight.detach().clone()
+        target_weight = learner.q_target.layers.lstm.weight_hh_l0
+        old_target = target_weight.detach().clone()
+
+        result = learner.learn(batch)
+
+        self.assertAlmostEqual(result["log"]["loss"], expected_loss.item(), places=6)
+        self.assertEqual(result["trained_samples"], 6)
+        self.assertEqual(result["version"], 1)
+        torch.testing.assert_close(weight.grad, expected_gradient)
+        self.assertFalse(torch.equal(weight, old_weight))
+        torch.testing.assert_close(target_weight, old_target.lerp(weight, learner.tau))
+
+
 class RuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
