@@ -1,5 +1,7 @@
 import numpy as np
 
+from omnirl.utils import tree_map
+
 from .base import BaseBuffer
 
 
@@ -32,7 +34,7 @@ class ReplayBuffer(BaseBuffer):
         replay_ratio: float | None = None,
     ):
         self.replay_ratio = replay_ratio
-        self.fragment_size = collection_fragment_length
+        self.unroll_length = collection_fragment_length
         self.batch_size = batch_size
         self.warmup_size = warmup_size
         self.max_size = max_size
@@ -41,6 +43,7 @@ class ReplayBuffer(BaseBuffer):
         self.collected_size = 0
         self.available_size = 0
         self.replayed_size = 0
+        self.last_rollout_size = 0
 
         state_dim = (state_dim,) if isinstance(state_dim, int) else tuple(state_dim)
 
@@ -53,9 +56,38 @@ class ReplayBuffer(BaseBuffer):
         self.next_state_memory = np.zeros((max_size, *state_dim), dtype=state_dtype)
         self.terminal_memory = np.zeros(max_size, dtype=np.bool_)
         self.extra_data_memory = {}
+        self.fragment_memory = {}
+
+    def _store_fragment_data(self, dones, initial_states):
+        """Store done flags and initial hidden states in matching fragment slots."""
+        num_envs = len(dones)
+        steps = self.unroll_length
+        max_chunks = self.max_size // steps
+        fields = dict(dones=dones, initial_hidden_states=initial_states)
+        if not self.fragment_memory:
+            self.max_size = max_chunks * steps
+            self.batch_size = max(1, self.batch_size // steps) * steps
+
+            def allocate(values):
+                return np.empty((max_chunks, *values.shape[1:]), dtype=values.dtype)
+
+            self.fragment_memory = tree_map(allocate, fields)
+
+        chunks = min(num_envs, max_chunks)
+        end = self.collected_size // steps + num_envs
+        slots = np.arange(end - chunks, end) % max_chunks
+
+        def store(memory, values):
+            memory[slots] = values[-chunks:]
+
+        tree_map(store, self.fragment_memory, fields)
 
     def add(self, rollout):
         """Store a rollout with leading [num_envs, num_steps] dimensions."""
+        initial_states = rollout.get("initial_hidden_states")
+        if initial_states is not None:
+            self._store_fragment_data(rollout["dones"], initial_states)
+
         count = rollout["rewards"].size
         size = min(count, self.max_size)
         offset = count - size
@@ -96,26 +128,33 @@ class ReplayBuffer(BaseBuffer):
             memory[start:end] = values[:first_size]
             memory[:remaining_size] = values[first_size:]
 
-        self.fragment_size = count
+        self.last_rollout_size = count
         self.collected_size += count
         self.available_size = min(self.max_size, self.collected_size)
 
     def _sample(self, size):
         """Return sampled indices and any sampling-specific batch fields."""
-        indices = self.rng.choice(self.available_size, size=size, replace=False)
-        return indices, {}
+        steps = self.unroll_length if self.fragment_memory else 1
+        slots = self.rng.choice(self.available_size // steps, size=size, replace=False)
+        return slots, {}
 
     def get_batch(self, rank, world_size):
         """Sample a rank-specific mini-batch from the replay buffer."""
         if not self.ready():
             return None
 
-        batch_per_worker = self.batch_size // world_size
+        steps = self.unroll_length if self.fragment_memory else 1
+        samples = self.batch_size // steps
+        batch_per_worker = samples // world_size
         start = rank * batch_per_worker
-        end = self.batch_size if rank == world_size - 1 else start + batch_per_worker
+        end = samples if rank == world_size - 1 else start + batch_per_worker
         size = end - start
 
         indices, sample_info = self._sample(size)
+        if self.fragment_memory:
+            fields = tree_map(lambda array: array[indices], self.fragment_memory)
+            sample_info.update(fields)
+            indices = indices[:, None] * steps + np.arange(steps)
 
         extra_data = {}
         for name, memory in self.extra_data_memory.items():
@@ -155,10 +194,10 @@ class ReplayBuffer(BaseBuffer):
         return self.replay_ratio is not None
 
     def can_sample(self, version):
-        """Keep a fragment's replay credit available while collecting the next."""
+        """Reserve one rollout's replay credit while collecting the next."""
         if self.replay_ratio is None:
             return True
-        extra_credit = max(self.batch_size, self.fragment_size * self.replay_ratio)
+        extra_credit = max(self.batch_size, self.last_rollout_size * self.replay_ratio)
         return not self.ready(extra_credit=extra_credit)
 
     def supports_prefetch(self):
@@ -230,13 +269,6 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self.beta_anneal_steps = beta_anneal_steps
         self.max_priority = 1.0
 
-        self.priority_memory = np.zeros(max_size, dtype=np.float32)
-        self.generation_memory = np.zeros(max_size, dtype=np.int64)
-
-        self.tree_capacity = 1 << (max_size - 1).bit_length()
-        self.sum_tree = np.zeros(2 * self.tree_capacity, dtype=np.float64)
-        self.min_tree = np.full(2 * self.tree_capacity, np.inf, dtype=np.float64)
-
     def _update_priorities(self, indices, priorities):
         """Update unique slots and their ancestors in both priority trees."""
         self.priority_memory[indices] = priorities
@@ -263,11 +295,21 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
     def add(self, rollout):
         """Store a rollout and initialize priorities for the written slots."""
+        first_add = self.collected_size == 0
         super().add(rollout)
 
-        size = min(rollout["rewards"].size, self.max_size)
-        start = (self.collected_size - size) % self.max_size
-        indices = (start + np.arange(size)) % self.max_size
+        steps = self.unroll_length if self.fragment_memory else 1
+        capacity = self.max_size // steps
+        if first_add:
+            self.priority_memory = np.zeros(capacity, dtype=np.float32)
+            self.generation_memory = np.zeros(capacity, dtype=np.int64)
+            self.tree_capacity = 1 << (capacity - 1).bit_length()
+            self.sum_tree = np.zeros(2 * self.tree_capacity, dtype=np.float64)
+            self.min_tree = np.full(2 * self.tree_capacity, np.inf, dtype=np.float64)
+
+        size = min(self.last_rollout_size // steps, capacity)
+        end = self.collected_size // steps
+        indices = np.arange(end - size, end) % capacity
         self.generation_memory[indices] += 1
         priorities = np.full(size, self.max_priority, dtype=np.float32)
         self._update_priorities(indices, priorities)
@@ -310,7 +352,10 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         indices = indices.reshape(-1)
         current = generations.reshape(-1) == self.generation_memory[indices]
         indices = indices[current]
-        priorities = np.abs(td_errors).reshape(-1)[current] + 1e-6
+        priorities = np.abs(td_errors)
+        if self.fragment_memory and priorities.ndim == 2:
+            priorities = priorities.max(axis=1)
+        priorities = priorities.reshape(-1)[current] + 1e-6
         if indices.size == 0:
             return
 

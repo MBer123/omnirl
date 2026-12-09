@@ -141,6 +141,80 @@ class RolloutBufferTest(unittest.TestCase):
 
 
 class ReplayBufferTest(unittest.TestCase):
+    def test_recurrent_replay_preserves_fragments_across_ring_writes(self):
+        replay_kwargs = {"batch_size": 13, "max_size": 13, "replay_ratio": 0.6}
+        memory = ReplayBuffer(
+            1, np.float32, 2, collection_fragment_length=4, **replay_kwargs
+        )
+        steps = np.arange(4, dtype=np.float32)
+        next_fragment = 0
+        writes = [(2, [0, 1]), (2, [3, 1, 2]), (4, [6, 7, 5])]
+        for num_envs, expected_slots in writes:
+            start = 4 * next_fragment
+            values = np.arange(start, start + 4 * num_envs, dtype=np.float32)
+            values = values.reshape(num_envs, 4)
+            hidden = values[:, :2, None]
+            terminals = values % 5 == 2
+            rollout = {
+                "states": values[..., None],
+                "next_states": values[..., None] + 1,
+                "action": (values % 2).astype(np.int64),
+                "rewards": values,
+                "terminals": terminals,
+                "dones": terminals | (values % 7 == 1),
+                "initial_hidden_states": (hidden, hidden + 100),
+                "extra_data": {"scores": (values + 5)[..., None]},
+            }
+            memory.add(rollout)
+            next_fragment += num_envs
+
+            expected = 4 * np.asarray(expected_slots)[:, None] + steps
+            rows = expected.flatten()
+            size = rows.size
+            self.assertEqual(memory.available_size, size)
+            self.assertEqual(memory.collected_size, next_fragment * 4)
+            np.testing.assert_array_equal(memory.state_memory[:size, 0], rows)
+            np.testing.assert_array_equal(memory.next_state_memory[:size, 0], rows + 1)
+            np.testing.assert_array_equal(memory.action_memory[:size], rows % 2)
+            np.testing.assert_array_equal(memory.reward_memory[:size], rows)
+            terminals = rows % 5 == 2
+            dones = terminals | (rows % 7 == 1)
+            np.testing.assert_array_equal(memory.terminal_memory[:size], terminals)
+            count = len(expected_slots)
+            stored_dones = memory.fragment_memory["dones"][:count]
+            np.testing.assert_array_equal(stored_dones, dones.reshape(count, 4))
+            stored_hidden, stored_cell = memory.fragment_memory["initial_hidden_states"]
+            expected_hidden = expected[:, :2, None]
+            np.testing.assert_array_equal(stored_hidden[:count], expected_hidden)
+            np.testing.assert_array_equal(stored_cell[:count], expected_hidden + 100)
+
+        for world_size, rank, count in ((1, 0, 3), (2, 0, 1), (2, 1, 2)):
+            batch = memory.get_batch(rank, world_size)
+            self.assertIsNotNone(batch)
+            rewards = batch["rewards"]
+            self.assertEqual(rewards.shape, (count, 4))
+            starts = rewards[:, 0]
+            self.assertEqual(len(np.unique(starts)), count)
+            self.assertTrue(np.isin(starts, expected[:, 0]).all())
+            sampled = starts[:, None] + steps
+            np.testing.assert_array_equal(rewards, sampled)
+            np.testing.assert_array_equal(batch["states"], sampled[..., None])
+            np.testing.assert_array_equal(batch["next_states"], sampled[..., None] + 1)
+            np.testing.assert_array_equal(batch["actions"], sampled % 2)
+            np.testing.assert_array_equal(batch["scores"], sampled[..., None] + 5)
+            terminals = sampled % 5 == 2
+            dones = terminals | (sampled % 7 == 1)
+            np.testing.assert_array_equal(batch["terminals"], terminals)
+            np.testing.assert_array_equal(batch["dones"], dones)
+            hidden, cell = batch["initial_hidden_states"]
+            expected_hidden = sampled[:, :2, None]
+            np.testing.assert_array_equal(hidden, expected_hidden)
+            np.testing.assert_array_equal(cell, expected_hidden + 100)
+
+        memory.on_learn([{}, {}])
+        self.assertEqual(memory.replayed_size, 12)
+        self.assertFalse(memory.ready())
+
     def test_replay_ratio_is_optional(self):
         for buffer_class in (ReplayBuffer, PrioritizedReplayBuffer):
             memory_kwargs = {
