@@ -1,5 +1,7 @@
+import copy
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -151,12 +153,17 @@ class BaseLearner(ABC):
 
 class DQNLearner(BaseLearner):
     """
-    Initialize the shared training parameters for DQN learners.
+    Initialize shared DQN training parameters, Q-networks, and optimizer.
 
     Args:
+        state_dim: Dimension of the environment state space.
+        action_dim: Dimension of the environment action space.
+        network_builder: Constructor for the online Q-network.
+        network_kwargs: Layer type and keyword arguments for the feature network.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         tau: Weight given to online network parameters in each target update.
+        lr: Learning rate for the online Q-network optimizer.
         max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -168,9 +175,14 @@ class DQNLearner(BaseLearner):
 
     def __init__(
         self,
+        state_dim: int | tuple[int, int, int],
+        action_dim: int,
+        network_builder: Callable[..., torch.nn.Module],
+        network_kwargs: dict | None = None,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
+        lr: float = 0.0003,
         max_grad_norm: float = 10.0,
         device: str = "cpu",
         seed: int | None = None,
@@ -193,6 +205,32 @@ class DQNLearner(BaseLearner):
         self.gamma = gamma
         self.tau = tau
         self.max_grad_norm = max_grad_norm
+
+        # Initialize online network and target network
+        network_kwargs = dict(network_kwargs or {})
+        layer_type = network_kwargs.pop("layer_type")
+        q_net = network_builder(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            layer_type=layer_type,
+            network_kwargs=network_kwargs,
+        )
+
+        self.q_eval = q_net.to(self.device)
+        self.q_target = copy.deepcopy(self.q_eval).to(self.device)
+
+        self.q_eval.train()
+        self.q_target.eval()
+
+        if self.is_distributed:
+            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
+            self.train_q_eval = DDP(self.q_eval, **ddp_kwargs)
+            self.q_target.load_state_dict(self.q_eval.state_dict())
+        else:
+            self.train_q_eval = self.q_eval
+
+        # Initialize optimizer
+        self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
 
     def _update_network_parameters(self, source_net, target_net):
         """Soft-update target network parameters from online network parameters."""

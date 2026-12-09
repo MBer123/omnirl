@@ -1,10 +1,8 @@
-import copy
+from functools import partial
 
 import ray
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base.learner import DQNLearner
 from omnirl.networks import QuantileQNetwork
@@ -54,12 +52,17 @@ class Learner(DQNLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            seed=seed,
+            state_dim=state_dim,
+            action_dim=action_dim,
+            network_builder=partial(QuantileQNetwork, num_quantiles=num_quantiles),
+            network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
             gamma=gamma,
             tau=tau,
+            lr=lr,
             max_grad_norm=max_grad_norm,
             device=device,
+            seed=seed,
             rank=rank,
             world_size=world_size,
             master_addr=master_addr,
@@ -68,33 +71,6 @@ class Learner(DQNLearner):
 
         # Initialize parameters
         self.num_quantiles = num_quantiles
-
-        # Initialize online network and target network
-        network_kwargs = dict(network_kwargs or {})
-        layer_type = network_kwargs.pop("layer_type")
-        q_net = QuantileQNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            layer_type=layer_type,
-            num_quantiles=num_quantiles,
-            network_kwargs=network_kwargs,
-        )
-
-        self.q_eval = q_net.to(self.device)
-        self.q_target = copy.deepcopy(self.q_eval).to(self.device)
-
-        self.q_eval.train()
-        self.q_target.eval()
-
-        if self.is_distributed:
-            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
-            self.train_q_eval = DDP(self.q_eval, **ddp_kwargs)
-            self.q_target.load_state_dict(self.q_eval.state_dict())
-        else:
-            self.train_q_eval = self.q_eval
-
-        # Initialize optimizer
-        self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
 
     def _quantile_huber_loss(self, current_quantiles, target_quantiles):
         """Compute the quantile Huber loss."""
