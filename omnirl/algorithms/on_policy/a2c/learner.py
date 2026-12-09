@@ -132,7 +132,7 @@ class Learner(BaseLearner):
             return self.train_actor(states.flatten(0, 1))
 
         def to_network_layout(state):
-            tensor = torch.tensor(state, device=self.device)
+            tensor = torch.as_tensor(state, device=self.device)
             return tensor.transpose(0, 1).contiguous()
 
         hidden = None
@@ -227,15 +227,15 @@ class Learner(BaseLearner):
                 torch_dist.all_reduce(stats)
 
             advantage_sum = stats[0]
-            advantage_square = stats[1]
+            advantage_square_sum = stats[1]
             return_sum = stats[2]
-            return_square = stats[3]
+            return_square_sum = stats[3]
             count = stats[4]
 
-            advantage_var = advantage_square - advantage_sum.square() / count
+            advantage_var = advantage_square_sum - advantage_sum.square() / count
             advantage_var = (advantage_var / (count - 1).clamp_min(1)).clamp_min(0)
 
-            return_var = return_square - return_sum.square() / count
+            return_var = return_square_sum - return_sum.square() / count
             return_var = (return_var / (count - 1).clamp_min(1)).clamp_min(0)
 
             advantage_mean = advantage_sum / count
