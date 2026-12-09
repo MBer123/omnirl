@@ -11,6 +11,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks.actors import StochasticActorNetwork
 from omnirl.networks.critics import ValueCriticNetwork
+from omnirl.utils.tree import tree_map
 
 
 @ray.remote
@@ -127,10 +128,34 @@ class Learner(BaseLearner):
         """Export actor network weights."""
         return self._state_dict(self.actor)
 
-    def _evaluate_action(self, states_tensor, actions_tensor):
+    def _actor_outputs(self, states, dones, initial_states):
+        """Return actor predictions in chunk-major order for all rollout steps."""
+        if not self.actor.recurrent:
+            return self.train_actor(states.flatten(0, 1))
+
+        def to_network_layout(state):
+            tensor = torch.as_tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = None
+        if initial_states is not None:
+            hidden = tree_map(to_network_layout, initial_states)
+        outputs = []
+        for t, observations in enumerate(states.unbind(1)):
+            output, hidden = self.train_actor(observations, hidden)
+            outputs.append(output)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.actor.reset_hidden_states(hidden, rows=rows)
+
+        return tree_map(lambda *steps: torch.stack(steps, 1).flatten(0, 1), *outputs)
+
+    def _evaluate_action(self, output, actions_tensor):
         """Evaluate action log probabilities and entropies under the current policy."""
         if self.is_continuous:
-            action_mean, action_log_std = self.train_actor(states_tensor)
+            action_mean, action_log_std = output
 
             action_std = action_log_std.exp()
             dist = Normal(action_mean, action_std)
@@ -138,19 +163,14 @@ class Learner(BaseLearner):
             dist_entropy = dist.entropy().sum(dim=-1)
             log_probs = dist.log_prob(actions_tensor).sum(dim=-1)
         else:
-            action_logits = self.train_actor(states_tensor)
-
-            dist = Categorical(logits=action_logits)
+            dist = Categorical(logits=output)
 
             dist_entropy = dist.entropy()
             log_probs = dist.log_prob(actions_tensor)
 
-        state_values = self.train_critic(states_tensor)
-
         return {
             "log_probs": log_probs.view(-1),
             "dist_entropy": dist_entropy.view(-1),
-            "state_values": state_values.view(-1),
         }
 
     def learn(self, batch):
@@ -178,10 +198,12 @@ class Learner(BaseLearner):
         else:
             flat_actions = actions_tensor.reshape(B * T)
 
-        results = self._evaluate_action(flat_states, flat_actions)
+        initial_states = batch.get("initial_hidden_states")
+        output = self._actor_outputs(states_tensor, dones_tensor, initial_states)
+        results = self._evaluate_action(output, flat_actions)
         new_log_probs = results["log_probs"].view(B, T)
         dist_entropy = results["dist_entropy"].view(B, T)
-        state_values = results["state_values"].view(B, T)
+        state_values = self.train_critic(flat_states).view(B, T)
 
         # Compute V-trace
         with torch.no_grad():
