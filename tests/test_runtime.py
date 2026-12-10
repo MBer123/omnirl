@@ -16,6 +16,7 @@ from omnirl.envs.gymnasium import EvaluationLoop
 from omnirl.runtime import Runner
 from omnirl.runtime.sampler import Sampler
 from omnirl.runtime.weight_store import WeightStore
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -201,8 +202,8 @@ class RecurrentReplayTestCase(unittest.TestCase):
                     following = next_states[row : row + 1, step : step + 1]
                     prefix = torch.cat((prefix, following), dim=1)
                 values, _ = network(prefix, initial)
-                outputs.append(values[0])
-        return torch.stack(outputs)
+                outputs.append(values)
+        return tree_map(lambda *steps: torch.cat(steps), *outputs)
 
 
 class RecurrentDQNTest(RecurrentReplayTestCase):
@@ -328,8 +329,8 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                 self.check_update(learner, expected_loss)
 
 
-class RecurrentDeterministicTestCase(RecurrentReplayTestCase):
-    def make_learner(self, agent, **kwargs):
+class RecurrentActorCriticTestCase(RecurrentReplayTestCase):
+    def make_learner(self, agent, action_dim=1, **kwargs):
         network = {
             "actor": {"layer_type": "LSTM", "lstm_hidden_dim": 2},
             "critic": {"layer_type": "MLP", "mlp_hidden_dims": [4]},
@@ -343,10 +344,10 @@ class RecurrentDeterministicTestCase(RecurrentReplayTestCase):
         ):
             torch.manual_seed(37)
             options = dict(network_kwargs=network, ckpt_dir=ckpt_dir)
-            return learner_class(1, 1, **options, **kwargs)
+            return learner_class(1, action_dim, **options, **kwargs)
 
 
-class RecurrentDDPGTest(RecurrentDeterministicTestCase):
+class RecurrentDDPGTest(RecurrentActorCriticTestCase):
     def test_replay_update_matches_episode_prefixes(self):
         from omnirl.algorithms.off_policy import ddpg
 
@@ -399,7 +400,7 @@ class RecurrentDDPGTest(RecurrentDeterministicTestCase):
         torch.testing.assert_close(actor_weight.grad, actor_gradient)
 
 
-class RecurrentTD3Test(RecurrentDeterministicTestCase):
+class RecurrentTD3Test(RecurrentActorCriticTestCase):
     def test_smoothed_twin_targets_and_delayed_updates(self):
         from omnirl.algorithms.off_policy import td3
 
@@ -471,6 +472,87 @@ class RecurrentTD3Test(RecurrentDeterministicTestCase):
         np.testing.assert_allclose(log["actor_loss"], actor_loss.item(), rtol=1e-6)
         actor_weight = learner.actor.layers.lstm.weight_hh_l0
         torch.testing.assert_close(actor_weight.grad, gradient)
+
+
+class RecurrentSACTest(RecurrentActorCriticTestCase):
+    def policy_terms(self, actor, successor=False):
+        output = self.episode_outputs(actor, successor)
+        if isinstance(output, tuple):
+            mean, log_std = output
+            dist = torch.distributions.Normal(mean, log_std.exp())
+            sample = dist.sample() if successor else dist.rsample()
+            action = sample.tanh()
+            correction = (1 - action.square() + 1e-6).log()
+            log_probs = (dist.log_prob(sample) - correction).sum(-1, keepdim=True)
+            return action, 1, log_probs
+        log_probs = output.log_softmax(dim=-1)
+        return None, log_probs.exp(), log_probs
+
+    @staticmethod
+    def policy_expectations(critics, states, policy):
+        action, weights, log_probs = policy
+        inputs = (states,) if action is None else (states, action)
+        q1, q2 = (critic(*inputs) for critic in critics)
+        return (weights * q1.minimum(q2)).sum(-1), (weights * log_probs).sum(-1)
+
+    def test_losses_and_gradients_match_episode_prefixes(self):
+        from omnirl.algorithms.off_policy import sac
+
+        states = torch.from_numpy(self.batch["states"]).flatten(0, 1)
+        next_states = torch.from_numpy(self.batch["next_states"]).flatten(0, 1)
+        rewards = torch.from_numpy(self.batch["rewards"]).flatten()
+        terminals = torch.from_numpy(self.batch["terminals"]).flatten()
+        for continuous in (True, False):
+            with self.subTest(continuous=continuous), torch.random.fork_rng(devices=[]):
+                learner = self.make_learner(sac, action_dim=2, is_continuous=continuous)
+                actor = copy.deepcopy(learner.actor)
+                log_alpha = learner.log_alpha.detach().clone()
+                alpha = log_alpha.exp()
+                critics = (learner.critic_1, learner.critic_2)
+                targets = (learner.target_critic_1, learner.target_critic_2)
+                batch = dict(self.batch)
+                if continuous:
+                    features = batch["states"] / 5
+                    batch["actions"] = np.concatenate((features, -features), axis=-1)
+                actions = torch.from_numpy(batch["actions"]).flatten(0, 1)
+                torch.manual_seed(53)
+                with torch.no_grad():
+                    for target in targets:
+                        for parameter in target.parameters():
+                            parameter.add_(0.3)
+                    following = self.policy_terms(actor, successor=True)
+                    next_q, next_log = self.policy_expectations(
+                        targets, next_states, following
+                    )
+                    soft_value = (next_q - alpha * next_log).masked_fill(terminals, 0)
+                    expected = rewards + learner.gamma * soft_value
+                    if continuous:
+                        predicted = [net(states, actions).flatten() for net in critics]
+                    else:
+                        rows = torch.arange(len(actions))
+                        predicted = [net(states)[rows, actions] for net in critics]
+                    critic_loss = (torch.stack(predicted) - expected).square().mean()
+                policy = self.policy_terms(actor)
+                torch.manual_seed(53)
+                result = learner.learn(batch)
+
+                q, log_probs = self.policy_expectations(critics, states, policy)
+                actor_loss = (alpha * log_probs - q).mean()
+                temp_loss = -log_alpha * (log_probs.mean() + learner.target_entropy)
+                weight = actor.layers.lstm.weight_hh_l0
+                gradient = torch.autograd.grad(actor_loss, weight)[0]
+                self.assertGreater(gradient.norm().item(), 0)
+                actor_weight = learner.actor.layers.lstm.weight_hh_l0
+                torch.testing.assert_close(actor_weight.grad, gradient)
+                losses = {
+                    "critic_loss": critic_loss,
+                    "actor_loss": actor_loss,
+                    "temp_loss": temp_loss,
+                }
+                for name, loss in losses.items():
+                    actual = result["log"][name]
+                    np.testing.assert_allclose(actual, loss.item(), rtol=1e-5)
+                self.assertEqual(result["trained_samples"], rewards.numel())
 
 
 class RuntimeTest(unittest.TestCase):

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from omnirl.algorithms.base.policy import StochasticPolicy
-from omnirl.algorithms.off_policy import ddpg
+from omnirl.algorithms.off_policy import ddpg, sac
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.base.collection import GymnasiumCollectionLoop
@@ -143,6 +143,14 @@ class RolloutBufferTest(unittest.TestCase):
 
 class ReplayBufferTest(unittest.TestCase):
     def test_ddpg_collection_replays_actions_and_actor_state(self):
+        self.check_collection_replay(ddpg, is_continuous=True)
+
+    def test_sac_collection_replays_actions_and_actor_state(self):
+        for is_continuous in (False, True):
+            with self.subTest(is_continuous=is_continuous):
+                self.check_collection_replay(sac, is_continuous)
+
+    def check_collection_replay(self, agent, is_continuous):
         observations = np.arange(5, dtype=np.float32).reshape(5, 1)
         env = Mock()
         env.reset.return_value = (observations[0], {})
@@ -151,11 +159,15 @@ class ReplayBufferTest(unittest.TestCase):
         ]
         collection = GymnasiumCollectionLoop(lambda: env)
         network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
-        bounds = {"action_low": np.array([-2.0]), "action_high": np.array([2.0])}
-        policy = ddpg.Policy(1, 1, is_continuous=True, network_kwargs=network, **bounds)
+        action_dim = 1 if is_continuous else 2
+        action_spec = dict(action_dim=action_dim, is_continuous=is_continuous)
+        bounds = {}
+        if is_continuous:
+            bounds = {"action_low": np.array([-2.0]), "action_high": np.array([2.0])}
+        policy = agent.Policy(1, **action_spec, network_kwargs=network, **bounds)
         policy.set_weights(policy.actor.state_dict(), version=0)
         options = {"collection_fragment_length": 2, "batch_size": 2, "max_size": 2}
-        memory = ReplayBuffer(1, np.float32, 1, is_continuous=True, **options)
+        memory = ReplayBuffer(1, np.float32, **action_spec, **options)
 
         memory.add(collection.run(policy, 2))
         first = memory.get_batch(0, 1)
@@ -164,13 +176,18 @@ class ReplayBufferTest(unittest.TestCase):
             np.testing.assert_array_equal(initial, 0)
         expected = policy.choose_action(first["states"])["hidden_states"]
 
+        policy.set_weights(policy.actor.state_dict(), version=1)
         memory.add(collection.run(policy, 2))
         second = memory.get_batch(0, 1)
         np.testing.assert_array_equal(second["states"], observations[[2, 0]][None])
+        np.testing.assert_array_equal(second["next_states"], observations[None, 3:5])
         np.testing.assert_array_equal(second["dones"], [[True, False]])
         np.testing.assert_array_equal(second["terminals"], [[False, False]])
         env_actions = [call.args[0] for call in env.step.call_args_list[-2:]]
-        np.testing.assert_array_equal(second["actions"][0] * 2, env_actions)
+        actions = second["actions"][0]
+        self.assertEqual(actions.dtype, np.float32 if is_continuous else np.int64)
+        expected_env_actions = actions * 2 if is_continuous else actions
+        np.testing.assert_array_equal(env_actions, expected_env_actions)
         initial_states = second["initial_hidden_states"]
         for initial, state in zip(initial_states, expected, strict=True):
             batch_first = state.transpose(0, 1).numpy()
