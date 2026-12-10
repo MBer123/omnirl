@@ -12,6 +12,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks import QuantileCriticNetwork, StochasticActorNetwork
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -175,6 +176,35 @@ class Learner(BaseLearner):
         loss = torch.abs(taus - (td.detach() < 0).float()) * huber
         return loss.sum(dim=1).mean()
 
+    def _sequence_outputs(self, states, next_states, dones, initial_states):
+        """Return current and successor policy outputs in fragment order."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        outputs = []
+        next_outputs = []
+        for t, observations in enumerate(states.unbind(1)):
+            output, hidden = self.train_actor(observations, hidden)
+            outputs.append(output)
+            with torch.no_grad():
+                next_output, _ = self.actor(next_states[:, t], hidden)
+                next_outputs.append(next_output)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.actor.reset_hidden_states(hidden, rows)
+
+        def flatten_steps(*steps):
+            return torch.stack(steps, dim=1).flatten(0, 1)
+
+        outputs = tree_map(flatten_steps, *outputs)
+        next_outputs = tree_map(flatten_steps, *next_outputs)
+        return outputs, next_outputs
+
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         states_tensor = torch.tensor(batch["states"], device=self.device)
@@ -186,12 +216,29 @@ class Learner(BaseLearner):
         states_tensor = states_tensor.float()
         next_states_tensor = next_states_tensor.float()
 
-        batch_size = rewards_tensor.shape[0]
+        batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
+
+        if self.actor.recurrent:
+            dones = torch.tensor(batch["dones"], device=self.device)
+            output, next_output = self._sequence_outputs(
+                states=states_tensor,
+                next_states=next_states_tensor,
+                dones=dones,
+                initial_states=batch["initial_hidden_states"],
+            )
+            states_tensor = states_tensor.flatten(0, 1)
+            next_states_tensor = next_states_tensor.flatten(0, 1)
+            actions_tensor = actions_tensor.flatten(0, 1)
+            rewards_tensor = rewards_tensor.flatten()
+            terminals_tensor = terminals_tensor.flatten()
+        else:
+            with torch.no_grad():
+                next_output = self.actor(next_states_tensor)
 
         with torch.no_grad():
             # Compute next log probabilities
-            action_mean, action_log_std = self.actor(next_states_tensor)
+            action_mean, action_log_std = next_output
             action_std = action_log_std.exp()
             dist = Normal(action_mean, action_std)
 
@@ -242,7 +289,9 @@ class Learner(BaseLearner):
             optimizer.step()
 
         # Compute log probabilities using re-sampling techology
-        action_mean, action_log_std = self.train_actor(states_tensor)
+        if not self.actor.recurrent:
+            output = self.train_actor(states_tensor)
+        action_mean, action_log_std = output
         action_std = torch.exp(action_log_std)
         dist = Normal(action_mean, action_std)
 

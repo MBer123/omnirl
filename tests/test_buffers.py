@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from omnirl.algorithms.base.policy import StochasticPolicy
-from omnirl.algorithms.off_policy import ddpg, sac
+from omnirl.algorithms.off_policy import ddpg, sac, tqc
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.base.collection import GymnasiumCollectionLoop
@@ -149,6 +149,9 @@ class ReplayBufferTest(unittest.TestCase):
         for is_continuous in (False, True):
             with self.subTest(is_continuous=is_continuous):
                 self.check_collection_replay(sac, is_continuous)
+
+    def test_tqc_collection_replays_actions_and_actor_state(self):
+        self.check_collection_replay(tqc, is_continuous=True)
 
     def check_collection_replay(self, agent, is_continuous):
         observations = np.arange(5, dtype=np.float32).reshape(5, 1)

@@ -555,6 +555,61 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
                 self.assertEqual(result["trained_samples"], rewards.numel())
 
 
+class RecurrentTQCTest(RecurrentActorCriticTestCase):
+    def sample_actions(self, actor, successor=False):
+        mean, log_std = self.episode_outputs(actor, successor)
+        dist = torch.distributions.Normal(mean, log_std.exp())
+        sample = dist.sample() if successor else dist.rsample()
+        actions = sample.tanh()
+        correction = (1 - actions.square() + 1e-6).log()
+        return actions, (dist.log_prob(sample) - correction).sum(-1, keepdim=True)
+
+    def test_sequence_quantile_targets_and_policy_gradient(self):
+        from omnirl.algorithms.off_policy import tqc
+
+        learner = self.make_learner(tqc, num_critics=2, num_quantiles=3, drop_per_net=1)
+        self.batch["actions"] = self.batch["states"] / 5
+        states = torch.from_numpy(self.batch["states"]).flatten(0, 1)
+        next_states = torch.from_numpy(self.batch["next_states"]).flatten(0, 1)
+        rewards = torch.from_numpy(self.batch["rewards"]).reshape(-1, 1)
+        terminals = torch.from_numpy(self.batch["terminals"]).reshape(-1, 1)
+        actor = copy.deepcopy(learner.actor)
+        log_alpha = learner.log_alpha.detach().clone()
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(53)
+            with torch.no_grad():
+                # The two largest quantiles can both come from the same critic.
+                learner.target_critics[0].output[-1].bias.add_(2.0)
+                next_actions, next_logs = self.sample_actions(actor, successor=True)
+                critics = learner.target_critics
+                quantiles = [net(next_states, next_actions) for net in critics]
+                kept = torch.cat(quantiles, dim=1).topk(4, largest=False).values
+                following = kept - log_alpha.exp() * next_logs
+                targets = rewards + learner.gamma * following.masked_fill(terminals, 0)
+            current_actions, logs = self.sample_actions(actor)
+            torch.manual_seed(53)
+            loss = Mock(wraps=learner._quantile_huber_loss)
+            with patch.object(learner, "_quantile_huber_loss", loss):
+                result = learner.learn(self.batch)
+
+        self.assertEqual(result["trained_samples"], rewards.numel())
+        self.assertEqual(loss.call_count, learner.num_critics)
+        for loss_call in loss.call_args_list:
+            torch.testing.assert_close(loss_call.args[1], targets)
+        current = [net(states, current_actions) for net in learner.critics]
+        mean_q = torch.cat(current, dim=1).mean(dim=1, keepdim=True)
+        actor_loss = (log_alpha.exp() * logs - mean_q).mean()
+        temp_loss = -log_alpha * (logs.mean() + learner.target_entropy)
+        weight = actor.layers.lstm.weight_hh_l0
+        gradient = torch.autograd.grad(actor_loss, weight)[0]
+        self.assertGreater(gradient.norm().item(), 0)
+        actor_weight = learner.actor.layers.lstm.weight_hh_l0
+        torch.testing.assert_close(actor_weight.grad, gradient)
+        log = result["log"]
+        np.testing.assert_allclose(log["actor_loss"], actor_loss.item(), rtol=1e-5)
+        np.testing.assert_allclose(log["temp_loss"], temp_loss.item(), rtol=1e-5)
+
+
 class RuntimeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
