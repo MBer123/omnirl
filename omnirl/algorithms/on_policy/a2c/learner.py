@@ -4,11 +4,11 @@ import torch.distributed as torch_dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from omnirl.algorithms.base.learner import ActorCriticLearner
+from omnirl.algorithms.base.learner import StochasticLearner
 
 
 @ray.remote
-class Learner(ActorCriticLearner):
+class Learner(StochasticLearner):
     """
     A2C learner agent.
 

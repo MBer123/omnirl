@@ -330,7 +330,7 @@ class DQNLearner(BaseLearner):
         self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
 
 
-class ActorCriticLearner(BaseLearner):
+class StochasticLearner(BaseLearner):
     """
     Shared learner for a stochastic actor and a value critic.
 

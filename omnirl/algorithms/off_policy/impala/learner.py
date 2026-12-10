@@ -3,11 +3,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from omnirl.algorithms.base.learner import ActorCriticLearner
+from omnirl.algorithms.base.learner import StochasticLearner
 
 
 @ray.remote
-class Learner(ActorCriticLearner):
+class Learner(StochasticLearner):
     """
     IMPALA learner agent.
 
