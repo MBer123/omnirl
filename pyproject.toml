@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnirl-framework"
-version = "0.24.0"
+version = "1.0.0"
 description = "A distributed reinforcement learning framework."
 readme = "README.md"
 authors = [
@@ -20,7 +20,7 @@ keywords = [
     "pytorch",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
