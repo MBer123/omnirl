@@ -68,6 +68,10 @@ class Policy(BasePolicy):
         self.actor = actor.to(self.device)
         self.actor.eval()
 
+    def reset_hidden_states(self, states, rows=None):
+        """Reset the actor's hidden states for all or selected batch entries."""
+        return self.actor.reset_hidden_states(states, rows=rows)
+
     def set_weights(self, weights, version=None):
         """Load external network weights into the actor network."""
         self.actor.load_state_dict(weights)
