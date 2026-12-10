@@ -119,7 +119,6 @@ class Runner:
         env_spec = env_meta["env_spec"]
         state_spec = env_meta["state_spec"]
         action_spec = env_meta["action_spec"]
-        eval_metrics = environment.EvaluationLoop.default_metrics
 
         # Load agent module arguments from config
         learner_kwargs = dict(agent_config.get("learner") or {})
@@ -235,11 +234,14 @@ class Runner:
 
         # Initialize cached statistics
         self.latest_train_info = {}
-        self.latest_eval_info = {
-            "version": 0,
-            "num_episodes": 0,
-            **eval_metrics,
-        }
+        self.latest_eval_info = {}
+        if self.evaluators:
+            self.latest_eval_info = {
+                "version": 0,
+                "num_episodes": 0,
+                **environment.EvaluationLoop.default_metrics,
+            }
+            self.aggregate_evaluations = environment.EvaluationLoop.aggregate
 
         # Initialize timing state
         self.start_time = 0.0
@@ -247,7 +249,6 @@ class Runner:
         self.next_log_time = float("inf")
         self.next_save_time = float("inf")
         self.stop_event = threading.Event()
-        self.aggregate_evaluations = environment.EvaluationLoop.aggregate
 
         # Initialize throughput counters
         self.last_collected_data = 0
@@ -492,9 +493,11 @@ class Runner:
         self._load_checkpoint()
         self._start_samplers()
 
-        self.stop_event.clear()
-        eval_thread = threading.Thread(target=self._start_evaluators, daemon=True)
-        eval_thread.start()
+        eval_thread = None
+        if self.evaluators:
+            self.stop_event.clear()
+            eval_thread = threading.Thread(target=self._start_evaluators, daemon=True)
+            eval_thread.start()
 
         self.start_time = time.perf_counter()
         self.last_log_time = self.start_time
@@ -512,8 +515,9 @@ class Runner:
             self._log_str("FINISH TRAINING")
 
         finally:
-            self.stop_event.set()
-            eval_thread.join()
+            if eval_thread is not None:
+                self.stop_event.set()
+                eval_thread.join()
             for sampler in self.samplers:
                 ray.kill(sampler)
             ray.get(self.learner.save_checkpoint.remote())

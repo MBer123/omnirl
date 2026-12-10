@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import ray
 
@@ -54,6 +56,35 @@ class IntegrationTest(unittest.TestCase):
                 return runner.trained_samples
             finally:
                 ray.shutdown()
+
+    def test_train_without_evaluators(self):
+        agent_config = {
+            "memory": {"batch_size": 4, "warmup_size": 4, "max_size": 32},
+            "network": {"layer_type": "MLP", "mlp_hidden_dims": [16, 16]},
+        }
+        with tempfile.TemporaryDirectory() as ckpt_dir:
+            self.addCleanup(ray.shutdown)
+            runner = Runner(
+                dqn,
+                gymnasium,
+                agent_config,
+                {"id": "CartPole-v1"},
+                ckpt_dir=ckpt_dir,
+                max_updates=1,
+                num_evaluators=0,
+            )
+            with (
+                patch.object(runner, "eval") as evaluate,
+                patch.object(runner, "_start_evaluators") as start_evaluators,
+                self.assertLogs(runner.log) as logs,
+            ):
+                runner.fit()
+            evaluate.assert_not_called()
+            start_evaluators.assert_not_called()
+            self.assertEqual(runner.version, 1)
+            self.assertTrue(Path(runner.ckpt_path).is_file())
+            self.assertEqual(runner.latest_eval_info, {})
+            self.assertNotIn("eval/", "\n".join(logs.output))
 
     def test_replay_runner_updates(self):
         agent_config = {

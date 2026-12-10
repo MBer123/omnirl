@@ -42,6 +42,8 @@ class ResourceAllocator:
             raise ValueError("Not enough CPUs available for the current configuration.")
 
         # Check GPU availability
+        if num_evaluators == 0:
+            num_evaluator_gpus = 0
         num_gpus = num_learners if learner_device == "gpu" else 0
         shared_gpus = max(num_sampler_gpus, num_evaluator_gpus)
         requested_gpus = max(num_gpus, shared_gpus)

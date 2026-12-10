@@ -75,6 +75,11 @@ class ResourceAllocatorTest(unittest.TestCase):
         self.assertNotIn(first_sampler_index, learner)
         self.assertTrue(learner.issubset(sampler))
 
+    def test_zero_evaluators_reserve_no_gpus(self):
+        kwargs = {"learner_device": "cpu", "num_sampler_gpus": 0}
+        allocator, _ = self.reserve(0, num_evaluators=0, num_evaluator_gpus=1, **kwargs)
+        self.assertEqual(allocator.allocations["evaluator"], [])
+
     def test_cpu_learners_allow_sampler_evaluator_sharing(self):
         allocator, _ = self.reserve(1, learner_device="cpu", num_learners=2)
         self.assertFalse(gpu_indices(allocator, "learner"))
