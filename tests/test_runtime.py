@@ -328,17 +328,14 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                 self.check_update(learner, expected_loss)
 
 
-class RecurrentDDPGTest(RecurrentReplayTestCase):
-    def test_replay_update_matches_episode_prefixes(self):
-        from omnirl.algorithms.off_policy import ddpg
-
+class RecurrentDeterministicTestCase(RecurrentReplayTestCase):
+    def make_learner(self, agent, **kwargs):
         network = {
             "actor": {"layer_type": "LSTM", "lstm_hidden_dim": 2},
             "critic": {"layer_type": "MLP", "mlp_hidden_dims": [4]},
         }
         thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
-        learner_class = ddpg.Learner.__ray_metadata__.modified_class
-        critic_lr = 0.03
+        learner_class = agent.Learner.__ray_metadata__.modified_class
         with (
             tempfile.TemporaryDirectory() as ckpt_dir,
             torch.random.fork_rng(devices=[]),
@@ -346,7 +343,15 @@ class RecurrentDDPGTest(RecurrentReplayTestCase):
         ):
             torch.manual_seed(37)
             options = dict(network_kwargs=network, ckpt_dir=ckpt_dir)
-            learner = learner_class(1, 1, critic_lr=critic_lr, **options)
+            return learner_class(1, 1, **options, **kwargs)
+
+
+class RecurrentDDPGTest(RecurrentDeterministicTestCase):
+    def test_replay_update_matches_episode_prefixes(self):
+        from omnirl.algorithms.off_policy import ddpg
+
+        critic_lr = 0.03
+        learner = self.make_learner(ddpg, critic_lr=critic_lr)
         with torch.no_grad():
             for target in (learner.target_actor, learner.target_critic):
                 for parameter in target.parameters():
@@ -392,6 +397,80 @@ class RecurrentDDPGTest(RecurrentReplayTestCase):
         critic_weight = learner.critic.layers[0].weight
         torch.testing.assert_close(critic_weight.grad, critic_gradient)
         torch.testing.assert_close(actor_weight.grad, actor_gradient)
+
+
+class RecurrentTD3Test(RecurrentDeterministicTestCase):
+    def test_smoothed_twin_targets_and_delayed_updates(self):
+        from omnirl.algorithms.off_policy import td3
+
+        learner = self.make_learner(td3, tau=0.25, delay_time=2)
+        batch = self.batch
+        batch["actions"] = batch["states"] / 5
+        states = torch.from_numpy(batch["states"]).flatten(0, 1)
+        next_states = torch.from_numpy(batch["next_states"]).flatten(0, 1)
+        actions = torch.from_numpy(batch["actions"]).flatten(0, 1)
+        rewards = torch.from_numpy(batch["rewards"]).flatten()
+        terminals = torch.from_numpy(batch["terminals"]).flatten()
+        draws = torch.tensor([4.0, -4.0, 0.4, -0.5, 0.3, 3.0])[:, None]
+        with torch.no_grad():
+            # Exercise action clipping and make both critics supply target values.
+            learner.target_actor.output.bias.add_(0.9)
+            learner.target_critic_2.output[-1].bias.sub_(0.6)
+            following = self.episode_outputs(learner.target_actor, successor=True)
+            clip = learner.noise_clip
+            noise = (learner.policy_noise * draws).clamp(-clip, clip)
+            smoothed = (following + noise).clamp(-1, 1)
+            q1 = learner.target_critic_1(next_states, smoothed).flatten()
+            q2 = learner.target_critic_2(next_states, smoothed).flatten()
+            targets = rewards + learner.gamma * q1.minimum(q2).masked_fill(terminals, 0)
+
+        online = (learner.actor, learner.critic_1, learner.critic_2)
+        target_nets = (
+            learner.target_actor,
+            learner.target_critic_1,
+            learner.target_critic_2,
+        )
+        vector = torch.nn.utils.parameters_to_vector
+        before = [vector(net.parameters()).detach() for net in target_nets]
+        reference_actor = copy.deepcopy(learner.actor)
+        original_actor = vector(reference_actor.parameters()).detach()
+        for version in (1, 2):
+            with torch.no_grad():
+                predicted = [net(states, actions).flatten() for net in online[1:]]
+                errors = torch.stack(predicted) - targets
+                critic_loss = errors.square().mean().item()
+            forward = Mock(wraps=learner.actor.forward)
+            with (
+                patch.object(torch, "randn_like", side_effect=draws.reshape_as),
+                patch.object(learner.actor, "forward", forward),
+            ):
+                result = learner.learn(batch)
+
+            self.assertEqual(result["trained_samples"], rewards.numel())
+            self.assertEqual(result["version"], version)
+            log = result["log"]
+            np.testing.assert_allclose(log["critic_loss"], critic_loss, rtol=1e-6)
+            actor_weights = vector(learner.actor.parameters())
+            if version == 1:
+                forward.assert_not_called()
+                self.assertEqual(log["actor_loss"], 0)
+                torch.testing.assert_close(actor_weights, original_actor)
+            else:
+                self.assertEqual(forward.call_count, batch["states"].shape[1])
+                self.assertFalse(torch.equal(actor_weights, original_actor))
+            tau = 0 if version == 1 else learner.tau
+            for initial, source, target in zip(before, online, target_nets):
+                expected = initial.lerp(vector(source.parameters()), tau)
+                torch.testing.assert_close(vector(target.parameters()), expected)
+
+        policy_actions = self.episode_outputs(reference_actor)
+        actor_loss = -learner.critic_1(states, policy_actions).mean()
+        weight = reference_actor.layers.lstm.weight_hh_l0
+        gradient = torch.autograd.grad(actor_loss, weight)[0]
+        self.assertGreater(gradient.norm().item(), 0)
+        np.testing.assert_allclose(log["actor_loss"], actor_loss.item(), rtol=1e-6)
+        actor_weight = learner.actor.layers.lstm.weight_hh_l0
+        torch.testing.assert_close(actor_weight.grad, gradient)
 
 
 class RuntimeTest(unittest.TestCase):

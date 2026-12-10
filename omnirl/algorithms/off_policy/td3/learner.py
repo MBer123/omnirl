@@ -9,6 +9,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks import DeterministicActorNetwork, QCriticNetwork
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -147,6 +148,37 @@ class Learner(BaseLearner):
         """Export actor network weights."""
         return self._state_dict(self.actor)
 
+    def _sequence_actions(self, states, next_states, dones, initial_states, train=True):
+        """Return target successor actions and, when due, online actions."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
+        actions = []
+        next_actions = []
+        for t, observations in enumerate(states.unbind(1)):
+            if train:
+                action, hidden = self.train_actor(observations, hidden)
+                actions.append(action)
+            with torch.no_grad():
+                _, target = self.target_actor(observations, target)
+                next_action, _ = self.target_actor(next_states[:, t], target)
+                next_actions.append(next_action)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    if train:
+                        hidden = self.actor.reset_hidden_states(hidden, rows)
+                    target = self.target_actor.reset_hidden_states(target, rows)
+
+        actions = torch.stack(actions, dim=1).flatten(0, 1) if train else None
+        next_actions = torch.stack(next_actions, dim=1).flatten(0, 1)
+        return actions, next_actions
+
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         states_tensor = torch.tensor(batch["states"], device=self.device)
@@ -158,12 +190,31 @@ class Learner(BaseLearner):
         states_tensor = states_tensor.float()
         next_states_tensor = next_states_tensor.float()
 
-        batch_size = rewards_tensor.shape[0]
+        batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
+        update_actor = (self.version + 1) % self.delay_time == 0
+
+        if self.actor.recurrent:
+            dones = torch.tensor(batch["dones"], device=self.device)
+            new_actions, next_actions = self._sequence_actions(
+                states=states_tensor,
+                next_states=next_states_tensor,
+                dones=dones,
+                initial_states=batch["initial_hidden_states"],
+                train=update_actor,
+            )
+            states_tensor = states_tensor.flatten(0, 1)
+            next_states_tensor = next_states_tensor.flatten(0, 1)
+            actions_tensor = actions_tensor.flatten(0, 1)
+            rewards_tensor = rewards_tensor.flatten()
+            terminals_tensor = terminals_tensor.flatten()
+        else:
+            new_actions = self.train_actor(states_tensor) if update_actor else None
+            with torch.no_grad():
+                next_actions = self.target_actor(next_states_tensor)
 
         with torch.no_grad():
             # Compute target values using the target network
-            next_actions = self.target_actor(next_states_tensor)
             action_noise = torch.randn_like(next_actions) * self.policy_noise
             action_noise = torch.clamp(action_noise, -self.noise_clip, self.noise_clip)
             next_actions = torch.clamp(next_actions + action_noise, -1, 1)
@@ -190,7 +241,7 @@ class Learner(BaseLearner):
 
         # Delay update actor
         self.version += 1
-        if self.version % self.delay_time != 0:
+        if not update_actor:
             return {
                 "log": {
                     "actor_loss": 0,
@@ -206,7 +257,6 @@ class Learner(BaseLearner):
             p.requires_grad_(False)
 
         # Update actor network
-        new_actions = self.train_actor(states_tensor)
         actor_loss = -torch.mean(self.critic_1(states_tensor, new_actions))
         self.actor_optimizer.zero_grad()
         actor_loss.backward(gradient=loss_scale)
