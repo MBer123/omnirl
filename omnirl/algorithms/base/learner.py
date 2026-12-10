@@ -10,7 +10,12 @@ import torch.optim as optim
 from torch.distributions import Categorical, Normal
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from omnirl.networks import StochasticActorNetwork, ValueCriticNetwork
+from omnirl.networks import (
+    DeterministicActorNetwork,
+    QCriticNetwork,
+    StochasticActorNetwork,
+    ValueCriticNetwork,
+)
 from omnirl.utils import set_global_seed, tree_map
 
 
@@ -325,6 +330,171 @@ class DQNLearner(BaseLearner):
 
         # Load online network
         self.q_eval.load_state_dict(state_dict)
+
+        # Load model version
+        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
+
+
+class DeterministicLearner(BaseLearner):
+    """
+    Base learner for algorithms with a deterministic actor.
+
+    Args:
+        state_dim: Dimension of the environment state space.
+        action_dim: Dimension of the environment action space.
+        network_kwargs: Layer types and keyword arguments for the actor and critics.
+        ckpt_dir: Directory path to save model checkpoints.
+        gamma: Discount factor.
+        tau: Weight given to online network parameters in each target update.
+        actor_lr: Learning rate for the actor optimizer.
+        critic_lr: Learning rate for each critic optimizer.
+        critic_names: Attribute names for the online critics in this learner.
+        device: Torch device to run the networks on.
+        seed: Random seed used to ensure consistent results across runs.
+        rank: Distributed learner rank.
+        world_size: Total number of distributed learners.
+        master_addr: Master address used to initialize distributed training.
+        master_port: Master port used to initialize distributed training.
+    """
+
+    def __init__(
+        self,
+        state_dim: int | tuple[int, int, int],
+        action_dim: int,
+        network_kwargs: dict | None = None,
+        ckpt_dir: str = "checkpoints",
+        gamma: float = 0.99,
+        tau: float = 0.005,
+        actor_lr: float = 0.0003,
+        critic_lr: float = 0.0003,
+        critic_names: tuple[str, ...] = ("critic",),
+        device: str = "cpu",
+        seed: int | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        master_addr: str = "127.0.0.1",
+        master_port: int = 29500,
+    ):
+        super().__init__(
+            seed=seed,
+            ckpt_dir=ckpt_dir,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            master_addr=master_addr,
+            master_port=master_port,
+        )
+
+        # Initialize parameters
+        self.gamma = gamma
+        self.tau = tau
+
+        # Initialize actor and target actor
+        network_kwargs = dict(network_kwargs or {})
+        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        actor_layer_type = actor_kwargs.pop("layer_type")
+        actor = DeterministicActorNetwork(
+            state_dim=state_dim,
+            action_dim=action_dim,
+            layer_type=actor_layer_type,
+            network_kwargs=actor_kwargs,
+        )
+
+        self.actor = actor.to(self.device)
+        self.target_actor = copy.deepcopy(self.actor).to(self.device)
+
+        self.actor.train()
+        self.target_actor.eval()
+
+        ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
+        if self.is_distributed:
+            self.train_actor = DDP(self.actor, **ddp_kwargs)
+            self.target_actor.load_state_dict(self.actor.state_dict())
+        else:
+            self.train_actor = self.actor
+
+        # Initialize optimizer
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
+
+        # Initialize critics and their target networks
+        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
+        critic_layer_type = critic_kwargs.pop("layer_type")
+        for name in critic_names:
+            critic = QCriticNetwork(
+                state_dim=state_dim,
+                action_dim=action_dim,
+                layer_type=critic_layer_type,
+                network_kwargs=critic_kwargs,
+            )
+
+            critic = critic.to(self.device)
+            target_critic = copy.deepcopy(critic).to(self.device)
+
+            critic.train()
+            target_critic.eval()
+
+            if self.is_distributed:
+                train_critic = DDP(critic, **ddp_kwargs)
+                target_critic.load_state_dict(critic.state_dict())
+            else:
+                train_critic = critic
+
+            critic_optimizer = optim.Adam(critic.parameters(), lr=critic_lr)
+            setattr(self, name, critic)
+            setattr(self, f"target_{name}", target_critic)
+            setattr(self, f"train_{name}", train_critic)
+            setattr(self, f"{name}_optimizer", critic_optimizer)
+
+    def _update_network_parameters(self, source_net, target_net):
+        """Soft-update target network parameters from online network parameters."""
+        with torch.no_grad():
+            zip_params = zip(source_net.parameters(), target_net.parameters())
+            for source_params, target_params in zip_params:
+                params = self.tau * source_params + (1 - self.tau) * target_params
+                target_params.data.copy_(params)
+
+    def get_weights(self):
+        """Export actor network weights."""
+        return self._state_dict(self.actor)
+
+    def _sequence_actions(self, states, next_states, dones, initial_states, train=True):
+        """Return target successor actions and, when due, online actions."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
+        actions = []
+        next_actions = []
+        for t, observations in enumerate(states.unbind(1)):
+            if train:
+                action, hidden = self.train_actor(observations, hidden)
+                actions.append(action)
+            with torch.no_grad():
+                _, target = self.target_actor(observations, target)
+                next_action, _ = self.target_actor(next_states[:, t], target)
+                next_actions.append(next_action)
+
+            if t + 1 < states.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    if train:
+                        hidden = self.actor.reset_hidden_states(hidden, rows)
+                    target = self.target_actor.reset_hidden_states(target, rows)
+
+        actions = torch.stack(actions, dim=1).flatten(0, 1) if train else None
+        next_actions = torch.stack(next_actions, dim=1).flatten(0, 1)
+        return actions, next_actions
+
+    def load_model(self, model_path):
+        """Load actor from pre-trained model weights."""
+        path = os.path.join(self.ckpt_dir, model_path)
+        state_dict = torch.load(path, map_location=self.device)
+
+        # Load actor network
+        self.actor.load_state_dict(state_dict)
 
         # Load model version
         self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))

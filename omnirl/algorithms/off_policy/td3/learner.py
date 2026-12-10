@@ -1,19 +1,14 @@
-import copy
 import os
 
 import ray
 import torch
 import torch.nn.functional as F
-import torch.optim as optim
-from torch.nn.parallel import DistributedDataParallel as DDP
 
-from omnirl.algorithms.base import BaseLearner
-from omnirl.networks import DeterministicActorNetwork, QCriticNetwork
-from omnirl.utils import tree_map
+from omnirl.algorithms.base.learner import DeterministicLearner
 
 
 @ray.remote
-class Learner(BaseLearner):
+class Learner(DeterministicLearner):
     """
     TD3 learner agent.
 
@@ -60,9 +55,17 @@ class Learner(BaseLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            seed=seed,
+            state_dim=state_dim,
+            action_dim=action_dim,
+            network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
+            gamma=gamma,
+            tau=tau,
+            actor_lr=actor_lr,
+            critic_lr=critic_lr,
+            critic_names=("critic_1", "critic_2"),
             device=device,
+            seed=seed,
             rank=rank,
             world_size=world_size,
             master_addr=master_addr,
@@ -70,114 +73,9 @@ class Learner(BaseLearner):
         )
 
         # Initialize parameters
-        self.gamma = gamma
-        self.tau = tau
         self.policy_noise = policy_noise
         self.noise_clip = noise_clip
         self.delay_time = delay_time
-
-        # Initialize online network and target network
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
-        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
-        actor_layer_type = actor_kwargs.pop("layer_type")
-        critic_layer_type = critic_kwargs.pop("layer_type")
-
-        actor = DeterministicActorNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            layer_type=actor_layer_type,
-            network_kwargs=actor_kwargs,
-        )
-        critic_1 = QCriticNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            layer_type=critic_layer_type,
-            network_kwargs=critic_kwargs,
-        )
-        critic_2 = QCriticNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            layer_type=critic_layer_type,
-            network_kwargs=critic_kwargs,
-        )
-
-        self.actor = actor.to(self.device)
-        self.target_actor = copy.deepcopy(self.actor).to(self.device)
-
-        self.critic_1 = critic_1.to(self.device)
-        self.critic_2 = critic_2.to(self.device)
-        self.target_critic_1 = copy.deepcopy(self.critic_1).to(self.device)
-        self.target_critic_2 = copy.deepcopy(self.critic_2).to(self.device)
-
-        self.actor.train()
-        self.critic_1.train()
-        self.critic_2.train()
-
-        self.target_actor.eval()
-        self.target_critic_1.eval()
-        self.target_critic_2.eval()
-
-        if self.is_distributed:
-            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
-            self.train_actor = DDP(self.actor, **ddp_kwargs)
-            self.train_critic_1 = DDP(self.critic_1, **ddp_kwargs)
-            self.train_critic_2 = DDP(self.critic_2, **ddp_kwargs)
-            self.target_actor.load_state_dict(self.actor.state_dict())
-            self.target_critic_1.load_state_dict(self.critic_1.state_dict())
-            self.target_critic_2.load_state_dict(self.critic_2.state_dict())
-        else:
-            self.train_actor = self.actor
-            self.train_critic_1 = self.critic_1
-            self.train_critic_2 = self.critic_2
-
-        # Initialize optimizer
-        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
-        self.critic_1_optimizer = optim.Adam(self.critic_1.parameters(), lr=critic_lr)
-        self.critic_2_optimizer = optim.Adam(self.critic_2.parameters(), lr=critic_lr)
-
-    def _update_network_parameters(self, source_net, target_net):
-        """Soft-update target network parameters from online network parameters."""
-        with torch.no_grad():
-            zip_params = zip(source_net.parameters(), target_net.parameters())
-            for source_params, target_params in zip_params:
-                params = self.tau * source_params + (1 - self.tau) * target_params
-                target_params.data.copy_(params)
-
-    def get_weights(self):
-        """Export actor network weights."""
-        return self._state_dict(self.actor)
-
-    def _sequence_actions(self, states, next_states, dones, initial_states, train=True):
-        """Return target successor actions and, when due, online actions."""
-
-        def to_network_layout(state):
-            tensor = torch.tensor(state, device=self.device)
-            return tensor.transpose(0, 1).contiguous()
-
-        hidden = tree_map(to_network_layout, initial_states)
-        target = hidden
-        actions = []
-        next_actions = []
-        for t, observations in enumerate(states.unbind(1)):
-            if train:
-                action, hidden = self.train_actor(observations, hidden)
-                actions.append(action)
-            with torch.no_grad():
-                _, target = self.target_actor(observations, target)
-                next_action, _ = self.target_actor(next_states[:, t], target)
-                next_actions.append(next_action)
-
-            if t + 1 < states.size(1):
-                rows = dones[:, t].nonzero().flatten()
-                if rows.numel():
-                    if train:
-                        hidden = self.actor.reset_hidden_states(hidden, rows)
-                    target = self.target_actor.reset_hidden_states(target, rows)
-
-        actions = torch.stack(actions, dim=1).flatten(0, 1) if train else None
-        next_actions = torch.stack(next_actions, dim=1).flatten(0, 1)
-        return actions, next_actions
 
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
@@ -328,14 +226,3 @@ class Learner(BaseLearner):
         self.version = ckpt["version"]
 
         return {"version": self.get_version(), "weights": self.get_weights()}
-
-    def load_model(self, model_path):
-        """Load actor from pre-trained model weights."""
-        path = os.path.join(self.ckpt_dir, model_path)
-        state_dict = torch.load(path, map_location=self.device)
-
-        # Load actor network
-        self.actor.load_state_dict(state_dict)
-
-        # Load model version
-        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
