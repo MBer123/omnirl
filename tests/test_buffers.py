@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from omnirl.algorithms.base.policy import StochasticPolicy
+from omnirl.algorithms.off_policy import ddpg
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.base.collection import GymnasiumCollectionLoop
@@ -141,6 +142,40 @@ class RolloutBufferTest(unittest.TestCase):
 
 
 class ReplayBufferTest(unittest.TestCase):
+    def test_ddpg_collection_replays_actions_and_actor_state(self):
+        observations = np.arange(5, dtype=np.float32).reshape(5, 1)
+        env = Mock()
+        env.reset.return_value = (observations[0], {})
+        env.step.side_effect = [
+            (observations[t], float(t), False, t == 3, {}) for t in range(1, 5)
+        ]
+        collection = GymnasiumCollectionLoop(lambda: env)
+        network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
+        bounds = {"action_low": np.array([-2.0]), "action_high": np.array([2.0])}
+        policy = ddpg.Policy(1, 1, is_continuous=True, network_kwargs=network, **bounds)
+        policy.set_weights(policy.actor.state_dict(), version=0)
+        options = {"collection_fragment_length": 2, "batch_size": 2, "max_size": 2}
+        memory = ReplayBuffer(1, np.float32, 1, is_continuous=True, **options)
+
+        memory.add(collection.run(policy, 2))
+        first = memory.get_batch(0, 1)
+        np.testing.assert_array_equal(first["states"], observations[None, :2])
+        for initial in first["initial_hidden_states"]:
+            np.testing.assert_array_equal(initial, 0)
+        expected = policy.choose_action(first["states"])["hidden_states"]
+
+        memory.add(collection.run(policy, 2))
+        second = memory.get_batch(0, 1)
+        np.testing.assert_array_equal(second["states"], observations[[2, 0]][None])
+        np.testing.assert_array_equal(second["dones"], [[True, False]])
+        np.testing.assert_array_equal(second["terminals"], [[False, False]])
+        env_actions = [call.args[0] for call in env.step.call_args_list[-2:]]
+        np.testing.assert_array_equal(second["actions"][0] * 2, env_actions)
+        initial_states = second["initial_hidden_states"]
+        for initial, state in zip(initial_states, expected, strict=True):
+            batch_first = state.transpose(0, 1).numpy()
+            np.testing.assert_allclose(initial, batch_first, atol=1e-6)
+
     def test_recurrent_replay_preserves_fragments_across_ring_writes(self):
         replay_kwargs = {"batch_size": 13, "max_size": 13, "replay_ratio": 0.6}
         memory = ReplayBuffer(

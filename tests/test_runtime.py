@@ -1,3 +1,4 @@
+import copy
 import tempfile
 import threading
 import unittest
@@ -168,7 +169,7 @@ class BufferRoutingTest(unittest.TestCase):
         self.assertEqual((first_info["version"], second_info["version"]), (7, 7))
 
 
-class RecurrentDQNTest(unittest.TestCase):
+class RecurrentReplayTestCase(unittest.TestCase):
     def setUp(self):
         states = np.array([[1, -3, -2], [-4, 0.5, 4]], dtype=np.float32)
         next_states = np.array([[8, -2, 3], [0.5, -7, 5]], dtype=np.float32)
@@ -182,24 +183,6 @@ class RecurrentDQNTest(unittest.TestCase):
             "dones": np.array([[True, False, False], [False, True, False]]),
             "initial_hidden_states": (hidden, -hidden),
         }
-
-    def make_learner(self, agent, **kwargs):
-        learner_class = agent.Learner.__ray_metadata__.modified_class
-        network = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
-        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
-        with (
-            tempfile.TemporaryDirectory() as ckpt_dir,
-            torch.random.fork_rng(devices=[]),
-            patch.multiple(torch, **thread_settings),
-        ):
-            # Double Q's greedy action depends on which network supplies the history.
-            torch.manual_seed(947)
-            options = dict(network_kwargs=network, ckpt_dir=ckpt_dir, **kwargs)
-            learner = learner_class(1, 2, **options)
-        with torch.no_grad():
-            for parameter in learner.q_target.parameters():
-                parameter.add_(0.8)
-        return learner
 
     def episode_outputs(self, network, successor=False):
         states = torch.from_numpy(self.batch["states"])
@@ -220,6 +203,26 @@ class RecurrentDQNTest(unittest.TestCase):
                 values, _ = network(prefix, initial)
                 outputs.append(values[0])
         return torch.stack(outputs)
+
+
+class RecurrentDQNTest(RecurrentReplayTestCase):
+    def make_learner(self, agent, **kwargs):
+        learner_class = agent.Learner.__ray_metadata__.modified_class
+        network = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            # Double Q's greedy action depends on which network supplies the history.
+            torch.manual_seed(947)
+            options = dict(network_kwargs=network, ckpt_dir=ckpt_dir, **kwargs)
+            learner = learner_class(1, 2, **options)
+        with torch.no_grad():
+            for parameter in learner.q_target.parameters():
+                parameter.add_(0.8)
+        return learner
 
     def check_update(self, learner, expected_loss):
         weight = learner.q_eval.layers.lstm.weight_hh_l0
@@ -323,6 +326,72 @@ class RecurrentDQNTest(unittest.TestCase):
                     weights = (taus[:, None] - (errors < 0).float()).abs()
                     expected_loss = (weights * huber).sum(dim=-1).mean()
                 self.check_update(learner, expected_loss)
+
+
+class RecurrentDDPGTest(RecurrentReplayTestCase):
+    def test_replay_update_matches_episode_prefixes(self):
+        from omnirl.algorithms.off_policy import ddpg
+
+        network = {
+            "actor": {"layer_type": "LSTM", "lstm_hidden_dim": 2},
+            "critic": {"layer_type": "MLP", "mlp_hidden_dims": [4]},
+        }
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        learner_class = ddpg.Learner.__ray_metadata__.modified_class
+        critic_lr = 0.03
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            torch.manual_seed(37)
+            options = dict(network_kwargs=network, ckpt_dir=ckpt_dir)
+            learner = learner_class(1, 1, critic_lr=critic_lr, **options)
+        with torch.no_grad():
+            for target in (learner.target_actor, learner.target_critic):
+                for parameter in target.parameters():
+                    parameter.add_(0.3)
+
+        batch = self.batch
+        actions = batch["states"] / 5
+        replay_options = dict(batch_size=6, max_size=6, collection_fragment_length=3)
+        memory_class = ddpg.Memory.__ray_metadata__.modified_class
+        memory = memory_class(1, np.float32, 1, is_continuous=True, **replay_options)
+        memory.add({**batch, "action": actions, "extra_data": {}})
+        states = torch.from_numpy(batch["states"]).flatten(0, 1)
+        next_states = torch.from_numpy(batch["next_states"]).flatten(0, 1)
+        rewards = torch.from_numpy(batch["rewards"]).flatten()
+        terminals = torch.from_numpy(batch["terminals"]).flatten()
+        with torch.no_grad():
+            following = self.episode_outputs(learner.target_actor, successor=True)
+            next_q = learner.target_critic(next_states, following).flatten()
+            targets = rewards + learner.gamma * next_q.masked_fill(terminals, 0)
+
+        reference_critic = copy.deepcopy(learner.critic)
+        optimizer = torch.optim.Adam(reference_critic.parameters(), lr=critic_lr)
+        replay_actions = torch.from_numpy(actions).flatten(0, 1)
+        predicted = reference_critic(states, replay_actions).flatten()
+        critic_loss = torch.nn.functional.mse_loss(predicted, targets)
+        critic_loss.backward()
+        optimizer.step()
+        policy_actions = self.episode_outputs(learner.actor)
+        actor_loss = -reference_critic(states, policy_actions).mean()
+        actor_weight = learner.actor.layers.lstm.weight_hh_l0
+        actor_gradient = torch.autograd.grad(actor_loss, actor_weight)[0]
+        critic_gradient = reference_critic.layers[0].weight.grad
+        self.assertGreater(actor_gradient.norm().item(), 0)
+        self.assertGreater(critic_gradient.norm().item(), 0)
+
+        result = learner.learn(memory.get_batch(0, 1))
+
+        self.assertEqual(result["trained_samples"], targets.numel())
+        self.assertEqual(result["version"], 1)
+        log = result["log"]
+        np.testing.assert_allclose(log["critic_loss"], critic_loss.item(), rtol=1e-6)
+        np.testing.assert_allclose(log["actor_loss"], actor_loss.item(), rtol=1e-6)
+        critic_weight = learner.critic.layers[0].weight
+        torch.testing.assert_close(critic_weight.grad, critic_gradient)
+        torch.testing.assert_close(actor_weight.grad, actor_gradient)
 
 
 class RuntimeTest(unittest.TestCase):
