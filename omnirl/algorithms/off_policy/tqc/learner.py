@@ -8,7 +8,6 @@ import torch.distributed as torch_dist
 import torch.nn as nn
 import torch.optim as optim
 from torch.distributions import Normal
-from torch.nn.parallel import DistributedDataParallel as DDP
 
 from omnirl.algorithms.base import BaseLearner
 from omnirl.networks import QuantileCriticNetwork, StochasticActorNetwork
@@ -130,14 +129,12 @@ class Learner(BaseLearner):
         self.critics.train()
         self.target_critics.eval()
 
+        self.train_actor = self._wrap_ddp(self.actor)
         if self.is_distributed:
-            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
-            self.train_actor = DDP(self.actor, **ddp_kwargs)
-            self.train_critics = [DDP(critic, **ddp_kwargs) for critic in self.critics]
+            self.train_critics = [self._wrap_ddp(critic) for critic in self.critics]
             for critic, target_critic in zip(self.critics, self.target_critics):
                 target_critic.load_state_dict(critic.state_dict())
         else:
-            self.train_actor = self.actor
             self.train_critics = self.critics
 
         # Initialize temperature

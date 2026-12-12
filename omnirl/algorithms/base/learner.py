@@ -74,6 +74,14 @@ class BaseLearner(ABC):
         # Initialize model version
         self.version = 0
 
+    def _wrap_ddp(self, network):
+        """Wrap the network in DDP if distributed training is enabled."""
+        if not self.is_distributed:
+            return network
+
+        ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
+        return DDP(network, **ddp_kwargs)
+
     @staticmethod
     def _state_dict(model):
         """Return the model state as detached CPU tensors."""
@@ -227,12 +235,9 @@ class DQNLearner(BaseLearner):
         self.q_eval.train()
         self.q_target.eval()
 
+        self.train_q_eval = self._wrap_ddp(self.q_eval)
         if self.is_distributed:
-            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
-            self.train_q_eval = DDP(self.q_eval, **ddp_kwargs)
             self.q_target.load_state_dict(self.q_eval.state_dict())
-        else:
-            self.train_q_eval = self.q_eval
 
         # Initialize optimizer
         self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
@@ -406,12 +411,9 @@ class DeterministicLearner(BaseLearner):
         self.actor.train()
         self.target_actor.eval()
 
-        ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
+        self.train_actor = self._wrap_ddp(self.actor)
         if self.is_distributed:
-            self.train_actor = DDP(self.actor, **ddp_kwargs)
             self.target_actor.load_state_dict(self.actor.state_dict())
-        else:
-            self.train_actor = self.actor
 
         # Initialize optimizer
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
@@ -433,11 +435,9 @@ class DeterministicLearner(BaseLearner):
             critic.train()
             target_critic.eval()
 
+            train_critic = self._wrap_ddp(critic)
             if self.is_distributed:
-                train_critic = DDP(critic, **ddp_kwargs)
                 target_critic.load_state_dict(critic.state_dict())
-            else:
-                train_critic = critic
 
             critic_optimizer = optim.Adam(critic.parameters(), lr=critic_lr)
             setattr(self, name, critic)
@@ -591,13 +591,8 @@ class StochasticLearner(BaseLearner):
         self.actor.train()
         self.critic.train()
 
-        if self.is_distributed:
-            ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
-            self.train_actor = DDP(self.actor, **ddp_kwargs)
-            self.train_critic = DDP(self.critic, **ddp_kwargs)
-        else:
-            self.train_actor = self.actor
-            self.train_critic = self.critic
+        self.train_actor = self._wrap_ddp(self.actor)
+        self.train_critic = self._wrap_ddp(self.critic)
 
         # Initialize optimizer
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
