@@ -185,14 +185,18 @@ class Runner:
             device, options = self.resources.get_allocation("sampler", i)
             offset = 1000 + i * num_envs_per_sampler
             seed = None if sampler_seed is None else sampler_seed + offset
+            collection_builder = partial(
+                environment.CollectionLoop,
+                env_builder=env_builder,
+                seed=seed,
+                num_envs=num_envs_per_sampler,
+                vector_mode=vector_mode,
+            )
             self.samplers.append(
                 Sampler.options(**options).remote(
-                    env_builder=env_builder,
                     policy_builder=policy_builder,
-                    collection_cls=environment.CollectionLoop,
-                    num_envs_per_sampler=num_envs_per_sampler,
+                    collection_builder=collection_builder,
                     collection_fragment_length=collection_fragment_length,
-                    vector_mode=vector_mode,
                     device=device,
                     seed=seed,
                 )
@@ -206,12 +210,16 @@ class Runner:
             device, options = self.resources.get_allocation("evaluator", i)
             offset = 2000 + i * num_envs_per_evaluator
             seed = None if evaluator_seed is None else evaluator_seed + offset
+            evaluation_builder = partial(
+                environment.EvaluationLoop,
+                env_builder=env_builder,
+                seed=seed,
+                num_envs=num_envs_per_evaluator,
+            )
             self.evaluators.append(
                 Evaluator.options(**options).remote(
-                    env_builder=env_builder,
                     policy_builder=policy_builder,
-                    evaluation_cls=environment.EvaluationLoop,
-                    num_envs_per_evaluator=num_envs_per_evaluator,
+                    evaluation_builder=evaluation_builder,
                     num_episodes_per_env=num_episodes_per_env,
                     device=device,
                     seed=seed,

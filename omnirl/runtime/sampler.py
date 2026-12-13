@@ -15,24 +15,18 @@ class Sampler:
     Generic distributed sampling worker.
 
     Args:
-        env_builder: Callable that builds an environment instance.
         policy_builder: Callable that builds a policy on the given device.
-        collection_cls: Environment-specific collection loop class.
-        num_envs_per_sampler: Number of environments sharing one inference batch.
+        collection_builder: Callable that builds the collection loop in this worker.
         collection_fragment_length: Steps collected per environment per transfer.
-        vector_mode: Run environments sequentially or in parallel.
         device: Torch device to run the policy on.
         seed: Random seed used to ensure consistent results across runs.
     """
 
     def __init__(
         self,
-        env_builder: Callable[[], Any],
         policy_builder: Callable[..., Any],
-        collection_cls: type,
-        num_envs_per_sampler: int = 1,
+        collection_builder: Callable[[], Any],
         collection_fragment_length: int = 1,
-        vector_mode: str = "sync",
         device: str = "cpu",
         seed: int | None = None,
     ):
@@ -44,16 +38,9 @@ class Sampler:
         if seed is not None:
             set_global_seed(seed)
 
-        # Initialize policy
+        # Initialize policy and collection loop
         self.policy = policy_builder(device=device)
-
-        # Initialize environment components
-        self.collection = collection_cls(
-            env_builder=env_builder,
-            seed=seed,
-            num_envs=num_envs_per_sampler,
-            vector_mode=vector_mode,
-        )
+        self.collection = collection_builder()
         self.fragment_length = collection_fragment_length
         self.pending_weights = None
         self.version = -1

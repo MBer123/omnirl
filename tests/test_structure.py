@@ -8,6 +8,7 @@ from unittest.mock import DEFAULT, Mock, patch
 import yaml
 
 from omnirl import run
+from omnirl.envs.base import BaseCollectionLoop, BaseEvaluationLoop
 from omnirl.runtime import Runner
 
 ALGORITHMS = {
@@ -111,6 +112,12 @@ class StructureTest(unittest.TestCase):
     def test_config_module_paths(self):
         paths = list(CONFIG_ROOT.rglob("*.yaml"))
         self.assertTrue(paths)
+        evaluation_kwargs = dict(env_builder=Mock(), seed=7, num_envs=2)
+        collection_kwargs = {**evaluation_kwargs, "vector_mode": "sync"}
+        loop_kwargs = {
+            BaseCollectionLoop: collection_kwargs,
+            BaseEvaluationLoop: evaluation_kwargs,
+        }
 
         for path in paths:
             with self.subTest(config=str(path)):
@@ -120,7 +127,15 @@ class StructureTest(unittest.TestCase):
                 if "agent" in config:
                     importlib.import_module(config["agent"]["module"])
                 else:
-                    importlib.import_module(config["env"]["module"])
+                    environment = importlib.import_module(config["env"]["module"])
+                    loop_kwargs[environment.CollectionLoop] = collection_kwargs
+                    loop_kwargs[environment.EvaluationLoop] = evaluation_kwargs
+
+        for loop_cls, kwargs in loop_kwargs.items():
+            with self.subTest(loop=loop_cls):
+                signature = inspect.signature(loop_cls)
+                self.assertEqual(set(signature.parameters), set(kwargs))
+                signature.bind(**kwargs)
 
     def test_config_fields(self):
         runner_params = set(inspect.signature(Runner.__init__).parameters)
@@ -360,9 +375,18 @@ class StructureTest(unittest.TestCase):
                         runner_kwargs.pop("learner_device")
                     runner = Runner(**runner_kwargs)
                     create_evaluator = mocks["Evaluator"].options.return_value.remote
+                    evaluation_loop = environment.EvaluationLoop
+                    evaluation_loop.assert_not_called()
                     for i, call in enumerate(create_evaluator.call_args_list):
-                        self.assertEqual(call.kwargs["num_envs_per_evaluator"], 4)
-                        self.assertEqual(call.kwargs["seed"], 2007 + i * 4)
+                        seed = 2007 + i * 4
+                        self.assertEqual(call.kwargs["seed"], seed)
+                        call.kwargs["evaluation_builder"]()
+                        kwargs = evaluation_loop.call_args.kwargs
+                        self.assertEqual(kwargs["num_envs"], 4)
+                        self.assertEqual(kwargs["seed"], seed)
+                        kwargs["env_builder"]()
+                        build_env = environment.EnvProvider.build
+                        build_env.assert_called_with(env_config={}, role="evaluation")
                     bundle_specs, sampler_indices, evaluator_indices = expected
                     bundles = []
                     for cpus, gpus in bundle_specs:

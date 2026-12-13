@@ -194,8 +194,8 @@ __all__ = ["EnvAdapter", "EnvProvider", "CollectionLoop", "EvaluationLoop"]
 
 - `EnvAdapter`：继承 `omnirl.envs.base` 中的 `BaseEnv`，封装具体环境。`reset()` 重置环境，`step()` 执行动作，`render()` 渲染画面，`close()` 关闭环境。
 - `EnvProvider`：继承 `BaseEnvProvider`，`build(env_config, role=None)` 根据配置创建环境，`get_spec(env_config)` 返回观测维度、动作范围等信息。
-- `CollectionLoop`：继承 `BaseCollectionLoop`，通过 `run(policy, num_steps)` 在每个环境中采样指定步数，并返回训练数据。
-- `EvaluationLoop`：继承 `BaseEvaluationLoop`，通过 `run(policy, num_episodes_per_env)` 在每个环境中完成指定回合数的评估，通过 `aggregate(eval_infos)` 汇总各评估进程的结果。`default_metrics` 保存各项评估指标的初始值。
+- `CollectionLoop`：继承 `BaseCollectionLoop`，构造函数接收 `env_builder`、`seed`、`num_envs` 和 `vector_mode` 四个关键字参数。通过 `run(policy, num_steps)` 在每个环境中采样指定步数，并返回训练数据。
+- `EvaluationLoop`：继承 `BaseEvaluationLoop`，构造函数接收 `env_builder`、`seed` 和 `num_envs` 三个关键字参数。通过 `run(policy, num_episodes_per_env)` 在每个环境中完成指定回合数的评估，通过 `aggregate(eval_infos)` 汇总各评估进程的结果。`default_metrics` 保存各项评估指标的初始值。
 
 在 Runner 配置中指定环境模块：
 

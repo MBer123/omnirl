@@ -10,6 +10,18 @@ from omnirl.envs.gymnasium import EnvAdapter, EnvProvider
 
 
 class GymnasiumEnvironmentTest(unittest.TestCase):
+    def test_collection_accepts_vector_settings_as_keywords(self):
+        env_builder = Mock()
+        with patch("omnirl.envs.base.collection.AsyncVectorEnv") as vector_env:
+            vector_env.return_value.reset.return_value = (np.zeros((3, 4)), {})
+            collection = CollectionLoop(
+                env_builder=env_builder, seed=17, num_envs=3, vector_mode="async"
+            )
+
+        vector_env.assert_called_once_with(env_builder, 3)
+        self.assertIs(collection.vector_env, vector_env.return_value)
+        collection.vector_env.reset.assert_called_once_with(seed=17)
+
     def test_collection_returns_batched_trajectories(self):
         for num_envs in (1, 3):
             for is_continuous in (False, True):

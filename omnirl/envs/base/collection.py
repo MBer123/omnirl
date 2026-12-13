@@ -10,7 +10,26 @@ from .core.vector import AsyncVectorEnv, SyncVectorEnv
 
 
 class BaseCollectionLoop(ABC):
-    """Shared collection interface used by samplers."""
+    """
+    Shared collection interface used by samplers.
+
+    Args:
+        env_builder: Callable that builds a new environment instance.
+        seed: Base seed for environment resets. Each environment adds its index.
+        num_envs: Number of environments sharing each policy inference batch.
+        vector_mode: Run environments sequentially or in parallel.
+    """
+
+    @abstractmethod
+    def __init__(
+        self,
+        env_builder: Callable[[], Any],
+        seed: int | None = None,
+        num_envs: int = 1,
+        vector_mode: str = "sync",
+    ) -> None:
+        """Initialize the collection loop inside the sampler."""
+        raise NotImplementedError
 
     @abstractmethod
     def run(self, policy: Any, num_steps: int) -> dict:

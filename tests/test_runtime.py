@@ -14,6 +14,7 @@ from omnirl.algorithms.base import BaseLearner
 from omnirl.buffers import PrioritizedReplayBuffer, ReplayBuffer, RolloutBuffer
 from omnirl.envs.gymnasium import EvaluationLoop
 from omnirl.runtime import Runner
+from omnirl.runtime.evaluator import Evaluator
 from omnirl.runtime.sampler import Sampler
 from omnirl.runtime.weight_store import WeightStore
 from omnirl.utils import tree_map
@@ -66,6 +67,17 @@ class SamplerCollectionTest(unittest.TestCase):
                 self.sampler.rollout(self.memory, self.store)
         self.memory.needs_fresh_weights.remote.assert_called_once_with()
         self.sampler.collection.run.assert_called_once()
+
+    def test_sampler_initializes_policy_and_collection_from_builders(self):
+        policy_builder = Mock()
+        collection_builder = Mock()
+        with patch("omnirl.runtime.sampler.torch"):
+            self.sampler.__init__(policy_builder, collection_builder, device="cpu")
+
+        policy_builder.assert_called_once_with(device="cpu")
+        collection_builder.assert_called_once_with()
+        self.assertIs(self.sampler.policy, policy_builder.return_value)
+        self.assertIs(self.sampler.collection, collection_builder.return_value)
 
     def test_collection_waits_for_weights_and_admission(self):
         self.memory.needs_fresh_weights.remote.return_value = True
@@ -124,6 +136,28 @@ class SamplerCollectionTest(unittest.TestCase):
 
         self.memory.can_sample.remote.assert_not_called()
         self.memory.stats.remote.assert_not_called()
+
+
+class EvaluatorTest(unittest.TestCase):
+    def test_evaluator_initializes_policy_and_evaluation_from_builders(self):
+        evaluator_class = Evaluator.__ray_metadata__.modified_class
+        policy_builder = Mock()
+        evaluation_builder = Mock()
+        with patch("omnirl.runtime.evaluator.torch"):
+            evaluator = evaluator_class(
+                policy_builder, evaluation_builder, num_episodes_per_env=3, device="cpu"
+            )
+
+        policy_builder.assert_called_once_with(device="cpu")
+        evaluation_builder.assert_called_once_with()
+        self.assertIs(evaluator.policy, policy_builder.return_value)
+        self.assertIs(evaluator.evaluation, evaluation_builder.return_value)
+
+        evaluator.evaluation.run.return_value = {"num_episodes": 6}
+        result = evaluator.evaluate({"weight": 1}, version=7)
+        evaluator.policy.set_weights.assert_called_once_with({"weight": 1}, 7)
+        evaluator.evaluation.run.assert_called_once_with(evaluator.policy, 3)
+        self.assertEqual(result, {"version": 7, "num_episodes": 6})
 
 
 class BufferRoutingTest(unittest.TestCase):

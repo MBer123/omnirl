@@ -194,8 +194,8 @@ The environment backend should provide:
 
 - `EnvAdapter`: inherits `BaseEnv` from `omnirl.envs.base` to wrap an environment. `reset()` resets the environment, `step()` executes an action, `render()` renders the environment, and `close()` releases resources.
 - `EnvProvider`: inherits `BaseEnvProvider`. `build(env_config, role=None)` creates an environment from configuration; `get_spec(env_config)` provides observation dimensions, action bounds, and related details.
-- `CollectionLoop`: inherits `BaseCollectionLoop`. `run(policy, num_steps)` collects the requested steps per environment and returns training data.
-- `EvaluationLoop`: inherits `BaseEvaluationLoop`. `run(policy, num_episodes_per_env)` evaluates the requested number of episodes in each environment; `aggregate(eval_infos)` combines evaluator results. The `default_metrics` class attribute stores initial metric values.
+- `CollectionLoop`: inherits `BaseCollectionLoop`. Its constructor accepts the four keyword arguments `env_builder`, `seed`, `num_envs`, and `vector_mode`. `run(policy, num_steps)` collects the requested steps per environment and returns training data.
+- `EvaluationLoop`: inherits `BaseEvaluationLoop`. Its constructor accepts the three keyword arguments `env_builder`, `seed`, and `num_envs`. `run(policy, num_episodes_per_env)` evaluates the requested number of episodes in each environment. `aggregate(eval_infos)` combines evaluator results. The `default_metrics` class attribute stores initial metric values.
 
 Set the backend module in a runner configuration:
 
