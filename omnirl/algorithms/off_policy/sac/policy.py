@@ -18,6 +18,7 @@ class Policy(BasePolicy):
         action_high: Upper bounds of the continuous action space.
         network_kwargs: Keyword arguments used to build the actor network.
         random_warmup: Whether fresh training uses random warm-up actions.
+        use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -30,6 +31,7 @@ class Policy(BasePolicy):
         action_high: np.ndarray | None = None,
         network_kwargs: dict | None = None,
         random_warmup: bool = True,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -70,6 +72,7 @@ class Policy(BasePolicy):
 
         self.actor = actor.to(self.device)
         self.actor.eval()
+        self._init_inference(self.actor, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the actor's hidden states for all or selected batch entries."""
@@ -85,11 +88,7 @@ class Policy(BasePolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.actor.recurrent:
-            output, hidden_states = self.actor(state, hidden_states)
-        else:
-            output = self.actor(state)
+        output, hidden_states = self._forward(state, hidden_states)
 
         if self.is_continuous:
             action_mean, _ = output
@@ -103,12 +102,9 @@ class Policy(BasePolicy):
     def sample_action(self, observations, hidden_states=None):
         """Sample stochastic actions for a batch of observations."""
         warmup = self.random_warmup and self.version == 0
-        if self.actor.recurrent or not warmup:
+        if self.recurrent or not warmup:
             state = torch.as_tensor(observations, device=self.device).float()
-            if self.actor.recurrent:
-                output, hidden_states = self.actor(state, hidden_states)
-            else:
-                output = self.actor(state)
+            output, hidden_states = self._forward(state, hidden_states)
 
         if warmup:
             if self.is_continuous:

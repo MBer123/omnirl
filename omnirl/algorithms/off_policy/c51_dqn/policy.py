@@ -23,6 +23,7 @@ class Policy(EpsilonGreedyPolicy):
         num_atoms: Number of atoms used by the categorical value distribution.
         v_min: Minimum value of the categorical support.
         v_max: Maximum value of the categorical support.
+        use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -41,6 +42,7 @@ class Policy(EpsilonGreedyPolicy):
         num_atoms: int = 51,
         v_min: float = -100,
         v_max: float = 100,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -65,11 +67,11 @@ class Policy(EpsilonGreedyPolicy):
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
             random_warmup=random_warmup,
-            recurrent=q_net.recurrent,
         )
 
         self.q_eval = q_net.to(self.device)
         self.q_eval.eval()
+        self._init_inference(self.q_eval, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the Q-network's hidden states for all or selected batch entries."""
@@ -87,11 +89,7 @@ class Policy(EpsilonGreedyPolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.recurrent:
-            q_logits, hidden_states = self.q_eval(state, hidden_states)
-        else:
-            q_logits = self.q_eval(state)
+        q_logits, hidden_states = self._forward(state, hidden_states)
         q_probabilities = torch.softmax(q_logits, dim=-1)
         q_values = (q_probabilities * self.support.view(1, 1, -1)).sum(dim=-1)
 

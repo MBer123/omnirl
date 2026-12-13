@@ -19,6 +19,7 @@ modules:
     epsilon_end: 0.01
     decay_steps: 100000
     random_warmup: true
+    use_cuda_graph: false
 
   network:
     layer_type: MLP

@@ -10,10 +10,25 @@ from omnirl.networks import (
     DeterministicActorNetwork,
     StochasticActorNetwork,
 )
+from omnirl.networks.base import CUDAGraphInference
 
 
 class BasePolicy(ABC):
     """Shared policy interface for local collection and evaluation."""
+
+    def _init_inference(self, model, use_cuda_graph):
+        """Use CUDA Graphs only for feedforward networks."""
+        self.recurrent = model.recurrent
+        self.inference = model
+        if use_cuda_graph and not self.recurrent:
+            self.inference = CUDAGraphInference(model)
+
+    def _forward(self, state, hidden_states):
+        """Run the network and preserve the recurrent state when applicable."""
+        if self.recurrent:
+            return self.inference(state, hidden_states)
+
+        return self.inference(state), hidden_states
 
     @abstractmethod
     def set_weights(self, weights: dict, version: int | None = None) -> None:
@@ -41,7 +56,6 @@ class EpsilonGreedyPolicy(BasePolicy):
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
-        recurrent: Whether the policy carries hidden states between observations.
     """
 
     def __init__(
@@ -51,7 +65,6 @@ class EpsilonGreedyPolicy(BasePolicy):
         epsilon_end: float,
         decay_steps: int,
         random_warmup: bool,
-        recurrent: bool,
     ):
         # Initialize parameters
         self.action_dim = action_dim
@@ -60,7 +73,6 @@ class EpsilonGreedyPolicy(BasePolicy):
         self.epsilon_end = epsilon_end
         self.epsilon_decay = (epsilon_end / epsilon_start) ** (1 / decay_steps)
         self.random_warmup = random_warmup
-        self.recurrent = recurrent
         self.version = -1
 
     @torch.no_grad()
@@ -102,6 +114,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
+        use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -117,6 +130,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
         epsilon_end: float = 0.01,
         decay_steps: int = 100000,
         random_warmup: bool = True,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -137,11 +151,11 @@ class DQNPolicy(EpsilonGreedyPolicy):
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
             random_warmup=random_warmup,
-            recurrent=q_net.recurrent,
         )
 
         self.q_eval = q_net.to(self.device)
         self.q_eval.eval()
+        self._init_inference(self.q_eval, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the Q-network's hidden states for all or selected batch entries."""
@@ -159,11 +173,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.recurrent:
-            q_values, hidden_states = self.q_eval(state, hidden_states)
-        else:
-            q_values = self.q_eval(state)
+        q_values, hidden_states = self._forward(state, hidden_states)
 
         action = torch.argmax(q_values, dim=-1)
         return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
@@ -182,6 +192,7 @@ class DeterministicPolicy(BasePolicy):
         network_kwargs: Keyword arguments used to build the actor network.
         action_noise: Standard deviation of Gaussian exploration noise.
         random_warmup: Whether fresh training uses random warm-up actions.
+        use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -195,6 +206,7 @@ class DeterministicPolicy(BasePolicy):
         network_kwargs: dict | None = None,
         action_noise: float = 0.1,
         random_warmup: bool = True,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -228,6 +240,7 @@ class DeterministicPolicy(BasePolicy):
 
         self.actor = actor.to(self.device)
         self.actor.eval()
+        self._init_inference(self.actor, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the actor's hidden states for all or selected batch entries."""
@@ -243,11 +256,7 @@ class DeterministicPolicy(BasePolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.actor.recurrent:
-            action, hidden_states = self.actor(state, hidden_states)
-        else:
-            action = self.actor(state)
+        action, hidden_states = self._forward(state, hidden_states)
         action = action * self.action_scale + self.action_bias
 
         return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
@@ -256,12 +265,9 @@ class DeterministicPolicy(BasePolicy):
     def sample_action(self, observations, hidden_states=None):
         """Sample noisy normalized actions for a batch of observations."""
         warmup = self.random_warmup and self.version == 0
-        if self.actor.recurrent or not warmup:
+        if self.recurrent or not warmup:
             state = torch.as_tensor(observations, device=self.device).float()
-            if self.actor.recurrent:
-                action, hidden_states = self.actor(state, hidden_states)
-            else:
-                action = self.actor(state)
+            action, hidden_states = self._forward(state, hidden_states)
 
         if warmup:
             scale = self.action_scale.expand(len(observations), -1)
@@ -291,6 +297,7 @@ class StochasticPolicy(BasePolicy):
         action_low: Lower bounds of the continuous action space.
         action_high: Upper bounds of the continuous action space.
         network_kwargs: Keyword arguments used to build the actor network.
+        use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -302,6 +309,7 @@ class StochasticPolicy(BasePolicy):
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
         network_kwargs: dict | None = None,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -340,6 +348,7 @@ class StochasticPolicy(BasePolicy):
 
         self.actor = actor.to(self.device)
         self.actor.eval()
+        self._init_inference(self.actor, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the actor's hidden states for all or selected batch entries."""
@@ -355,11 +364,7 @@ class StochasticPolicy(BasePolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.actor.recurrent:
-            output, hidden_states = self.actor(state, hidden_states)
-        else:
-            output = self.actor(state)
+        output, hidden_states = self._forward(state, hidden_states)
 
         if self.is_continuous:
             action_mean, _ = output
@@ -373,11 +378,7 @@ class StochasticPolicy(BasePolicy):
     def sample_action(self, observations, hidden_states=None):
         """Sample actions and log probabilities for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.actor.recurrent:
-            output, hidden_states = self.actor(state, hidden_states)
-        else:
-            output = self.actor(state)
+        output, hidden_states = self._forward(state, hidden_states)
 
         if self.is_continuous:
             action_mean, action_log_std = output

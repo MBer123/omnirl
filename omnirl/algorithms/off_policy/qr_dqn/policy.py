@@ -21,6 +21,7 @@ class Policy(EpsilonGreedyPolicy):
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
         num_quantiles: Number of quantiles used by the value distribution.
+        use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
         device: Torch device to run the network on.
     """
 
@@ -37,6 +38,7 @@ class Policy(EpsilonGreedyPolicy):
         decay_steps: int = 100000,
         random_warmup: bool = True,
         num_quantiles: int = 25,
+        use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
@@ -58,11 +60,11 @@ class Policy(EpsilonGreedyPolicy):
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
             random_warmup=random_warmup,
-            recurrent=q_net.recurrent,
         )
 
         self.q_eval = q_net.to(self.device)
         self.q_eval.eval()
+        self._init_inference(self.q_eval, use_cuda_graph)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the Q-network's hidden states for all or selected batch entries."""
@@ -80,11 +82,7 @@ class Policy(EpsilonGreedyPolicy):
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
         state = torch.as_tensor(observations, device=self.device).float()
-
-        if self.recurrent:
-            quantiles, hidden_states = self.q_eval(state, hidden_states)
-        else:
-            quantiles = self.q_eval(state)
+        quantiles, hidden_states = self._forward(state, hidden_states)
         q_values = quantiles.mean(dim=-1)
 
         action = torch.argmax(q_values, dim=-1)

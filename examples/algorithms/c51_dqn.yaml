@@ -25,6 +25,7 @@ modules:
     num_atoms: 51
     v_min: -100
     v_max: 100
+    use_cuda_graph: false
 
   network:
     layer_type: MLP

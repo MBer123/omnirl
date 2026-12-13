@@ -21,6 +21,7 @@ modules:
     decay_steps: 100000
     random_warmup: true
     num_quantiles: 25
+    use_cuda_graph: false
 
   network:
     layer_type: MLP

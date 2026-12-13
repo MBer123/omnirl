@@ -19,6 +19,9 @@ modules:
     batch_size: 512
     track_version: true
 
+  policy:
+    use_cuda_graph: false
+
   network:
     layer_type: RESNET
     stem_channels: 16

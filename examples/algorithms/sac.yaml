@@ -19,6 +19,7 @@ modules:
 
   policy:
     random_warmup: true
+    use_cuda_graph: false
 
   network:
     actor:
