@@ -76,8 +76,7 @@ class Policy(EpsilonGreedyPolicy):
     @torch.no_grad()
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
-        observations = np.asarray(observations, dtype=np.float32)
-        state = torch.as_tensor(observations, device=self.device)
+        state = torch.as_tensor(observations, device=self.device).float()
 
         if self.recurrent:
             q_values, hidden_states = self.q_eval(state, hidden_states)

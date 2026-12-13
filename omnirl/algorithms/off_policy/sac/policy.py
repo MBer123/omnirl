@@ -84,8 +84,7 @@ class Policy(BasePolicy):
     @torch.no_grad()
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
-        observations = np.asarray(observations, dtype=np.float32)
-        state = torch.as_tensor(observations, device=self.device)
+        state = torch.as_tensor(observations, device=self.device).float()
 
         if self.actor.recurrent:
             output, hidden_states = self.actor(state, hidden_states)
@@ -105,8 +104,7 @@ class Policy(BasePolicy):
         """Sample stochastic actions for a batch of observations."""
         warmup = self.random_warmup and self.version == 0
         if self.actor.recurrent or not warmup:
-            observations = np.asarray(observations, dtype=np.float32)
-            state = torch.as_tensor(observations, device=self.device)
+            state = torch.as_tensor(observations, device=self.device).float()
             if self.actor.recurrent:
                 output, hidden_states = self.actor(state, hidden_states)
             else:
