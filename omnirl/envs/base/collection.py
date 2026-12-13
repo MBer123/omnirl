@@ -6,6 +6,8 @@ import numpy as np
 
 from omnirl.utils import tree_map
 
+from .core.vector import AsyncVectorEnv, SyncVectorEnv
+
 
 class BaseCollectionLoop(ABC):
     """Shared collection interface used by samplers."""
@@ -24,6 +26,7 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
         env_builder: Callable that builds a new environment instance.
         seed: Base seed for environment resets. Each environment adds its index.
         num_envs: Number of environments sharing each policy inference batch.
+        vector_mode: Run environments sequentially or in parallel.
     """
 
     def __init__(
@@ -31,13 +34,15 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
         env_builder: Callable[[], Any],
         seed: int | None = None,
         num_envs: int = 1,
+        vector_mode: str = "sync",
     ):
-        self.envs = [env_builder() for _ in range(num_envs)]
-        self.observations = []
+        if vector_mode == "sync":
+            self.vector_env = SyncVectorEnv(env_builder, num_envs)
+        else:
+            self.vector_env = AsyncVectorEnv(env_builder, num_envs)
+
+        self.observations, _ = self.vector_env.reset(seed=seed)
         self.hidden_states = None
-        for i, env in enumerate(self.envs):
-            obs, _ = env.reset(seed=None if seed is None else seed + i)
-            self.observations.append(np.array(obs, copy=True))
 
     @staticmethod
     def _snapshot_hidden_state(state):
@@ -48,12 +53,12 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
     def run(self, policy, num_steps):
         """Return a rollout with leading [num_envs, num_steps] dimensions."""
         fields = ("states", "action", "rewards", "next_states", "terminals", "dones")
-        rollouts = [{name: [] for name in fields} for _ in self.envs]
+        rollouts = [{name: [] for name in fields} for _ in self.observations]
         rollouts = [{**rollout, "extra_data": {}} for rollout in rollouts]
 
         initial_states = None
         for step in range(num_steps):
-            observations = np.asarray(self.observations)
+            observations = self.observations
             states = self.hidden_states
             if step == 0 and states is not None:
                 initial_states = tree_map(self._snapshot_hidden_state, states)
@@ -66,32 +71,32 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
                 initial = policy.reset_hidden_states(template)
                 initial_states = tree_map(self._snapshot_hidden_state, initial)
 
-            done_envs = []
-            for i, env in enumerate(self.envs):
-                action = decision["env_action"][i]
-                next_observation, reward, terminated, truncated, _ = env.step(action)
-                done = terminated or truncated
+            result = self.vector_env.step(decision["env_action"])
+            self.observations, rewards, terminated, truncated, _ = result
+            dones = terminated | truncated
 
-                rollout = rollouts[i]
+            done_envs = []
+            for i, rollout in enumerate(rollouts):
+                next_state = self.observations[i]
+                if dones[i]:
+                    done_envs.append(i)
+                    next_state = np.array(next_state, copy=True)
+
                 rollout["states"].append(observations[i])
                 rollout["action"].append(np.array(decision["action"][i], copy=True))
-                rollout["rewards"].append(reward)
-                next_state = np.array(next_observation, copy=True)
+                rollout["rewards"].append(rewards[i])
                 rollout["next_states"].append(next_state)
-                rollout["terminals"].append(terminated)
-                rollout["dones"].append(done)
+                rollout["terminals"].append(terminated[i])
+                rollout["dones"].append(dones[i])
                 for name, values in decision["extra_data"].items():
                     value = np.array(values[i], copy=True)
                     rollout["extra_data"].setdefault(name, []).append(value)
 
-                if done:
-                    done_envs.append(i)
-                    next_observation, _ = env.reset()
-                    next_state = np.array(next_observation, copy=True)
-                self.observations[i] = next_state
-
-            if states is not None and done_envs:
-                states = policy.reset_hidden_states(states, rows=done_envs)
+            if done_envs:
+                reset_obs, _ = self.vector_env.reset(indices=done_envs)
+                self.observations[done_envs] = reset_obs
+                if states is not None:
+                    states = policy.reset_hidden_states(states, rows=done_envs)
             self.hidden_states = states
 
         rollout = {}

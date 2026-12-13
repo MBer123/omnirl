@@ -102,7 +102,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         np.testing.assert_array_equal(rollout["action"], [[0] * 3, [1] * 3])
         scores = rollout["extra_data"]["log_probs"]
         np.testing.assert_array_equal(scores, [[-0.5] * 3, [-0.2] * 3])
-        for index, env in enumerate(collection.envs):
+        for index, env in enumerate(collection.vector_env.envs):
             self.assertEqual(env.env.actions, [5 + index] * 3)
 
     def test_procgen_done_marks_termination(self):
