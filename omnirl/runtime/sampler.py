@@ -20,6 +20,7 @@ class Sampler:
         collection_cls: Environment-specific collection loop class.
         num_envs_per_sampler: Number of environments sharing one inference batch.
         collection_fragment_length: Steps collected per environment per transfer.
+        vector_mode: Run environments sequentially or in parallel.
         device: Torch device to run the policy on.
         seed: Random seed used to ensure consistent results across runs.
     """
@@ -31,6 +32,7 @@ class Sampler:
         collection_cls: type,
         num_envs_per_sampler: int = 1,
         collection_fragment_length: int = 1,
+        vector_mode: str = "sync",
         device: str = "cpu",
         seed: int | None = None,
     ):
@@ -50,6 +52,7 @@ class Sampler:
             env_builder=env_builder,
             seed=seed,
             num_envs=num_envs_per_sampler,
+            vector_mode=vector_mode,
         )
         self.fragment_length = collection_fragment_length
         self.pending_weights = None

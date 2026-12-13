@@ -18,6 +18,7 @@ learner:
   learner_device: cpu
 
 sampler:
+  vector_mode: sync
   num_samplers: 1
   num_envs_per_sampler: 16
   collection_fragment_length: 256

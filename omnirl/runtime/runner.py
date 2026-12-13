@@ -33,13 +33,14 @@ class Runner:
         num_samplers: Number of sampler actors.
         num_evaluators: Number of evaluator actors.
         num_buffers: Buffers sharing configured batch, capacity, and warm-up sizes.
-        num_envs_per_sampler: Number of environments sharing each sampler policy.
-        num_envs_per_evaluator: Number of environments sharing each evaluator policy.
+        num_envs_per_sampler: Number of environments sharing one inference batch.
+        num_envs_per_evaluator: Number of environments sharing one inference batch.
         collection_fragment_length: Steps collected per environment per transfer.
-        num_episodes_per_env: Number of evaluation episodes per environment.
+        num_episodes_per_env: Number of episodes per environment during evaluation.
         max_updates: Maximum number of learner updates.
         prefetch_depth: Maximum number of learner updates kept in flight.
         learner_device: Device selector used to run the learner.
+        vector_mode: Run environments sequentially or in parallel.
         num_sampler_gpus: Number of GPUs reserved for samplers.
         num_samplers_per_gpu: Maximum number of samplers sharing each GPU.
         num_evaluator_gpus: Number of GPUs reserved for evaluators.
@@ -73,6 +74,7 @@ class Runner:
         max_updates: int = 10000000,
         prefetch_depth: int = 1,
         learner_device: str = "cpu",
+        vector_mode: str = "sync",
         num_sampler_gpus: int = 0,
         num_samplers_per_gpu: int = 1,
         num_evaluator_gpus: int = 0,
@@ -190,6 +192,7 @@ class Runner:
                     collection_cls=environment.CollectionLoop,
                     num_envs_per_sampler=num_envs_per_sampler,
                     collection_fragment_length=collection_fragment_length,
+                    vector_mode=vector_mode,
                     device=device,
                     seed=seed,
                 )
