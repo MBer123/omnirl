@@ -372,7 +372,7 @@ class Runner:
             if not is_train:
                 break
 
-        return avg_info
+        return self.latest_eval_info
 
     def _submit_update(self):
         """Request batches and submit one learner update without waiting for it."""

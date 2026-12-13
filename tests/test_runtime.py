@@ -831,6 +831,12 @@ class RuntimeTest(unittest.TestCase):
         weight_refs = [evaluator.get_weight.remote() for evaluator in runner.evaluators]
         self.assertEqual(ray.get(weight_refs), [1.0, 1.0])
 
+        # Stop training while the evaluator waits for a newer policy version.
+        runner.stop_event = Mock()
+        runner.stop_event.is_set.side_effect = [False, True]
+        self.assertEqual(runner._start_evaluators(), result)
+        runner.stop_event.wait.assert_called_once()
+
     def test_replay_buffer(self):
         memory_kwargs = {
             "state_dim": 4,
