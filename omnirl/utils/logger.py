@@ -9,8 +9,7 @@ def setup_logger(name="OmniRL"):
     logger.setLevel(logging.INFO)
 
     h = logging.StreamHandler()
-    h.setFormatter(
-        logging.Formatter("[%(levelname)s:%(process)d %(asctime)s] %(message)s")
-    )
+    logging_info = "[%(levelname)s:%(process)d %(asctime)s] %(message)s"
+    h.setFormatter(logging.Formatter(logging_info))
     logger.addHandler(h)
     return logger
