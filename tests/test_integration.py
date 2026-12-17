@@ -123,7 +123,10 @@ class IntegrationTest(unittest.TestCase):
             "memory": {
                 "batch_size": 6,
             },
-            "network": {"layer_type": "MLP", "mlp_hidden_dims": [8, 8]},
+            "network": {
+                "actor": {"layer_type": "MLP", "mlp_hidden_dims": [8, 8]},
+                "critic": {"layer_type": "MLP", "mlp_hidden_dims": [8, 8]},
+            },
         }
         rollout_kwargs = {"num_envs": 4, "fragment_length": 3}
         trained_samples = self.run_updates(ppo, agent_config, **rollout_kwargs)

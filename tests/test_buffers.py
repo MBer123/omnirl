@@ -66,7 +66,7 @@ class RolloutBufferTest(unittest.TestCase):
                 (obs, 0.0, i == 0 and step == 2, False, {}) for step in range(1, 5)
             ]
         collection = GymnasiumCollectionLoop(Mock(side_effect=envs), num_envs=2)
-        network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
+        network = {"actor": {"layer_type": "LSTM", "lstm_hidden_dim": 3}}
         policy = StochasticPolicy(1, 2, network_kwargs=network)
         memory_kwargs = {
             "batch_size": 8,
@@ -161,7 +161,7 @@ class ReplayBufferTest(unittest.TestCase):
             (observations[t], float(t), False, t == 3, {}) for t in range(1, 5)
         ]
         collection = GymnasiumCollectionLoop(lambda: env)
-        network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
+        network = {"actor": {"layer_type": "LSTM", "lstm_hidden_dim": 3}}
         action_dim = 1 if is_continuous else 2
         action_spec = dict(action_dim=action_dim, is_continuous=is_continuous)
         bounds = {}

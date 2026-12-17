@@ -191,7 +191,7 @@ class DQNLearner(BaseLearner):
         state_dim: int | tuple[int, int, int],
         action_dim: int,
         network_builder: Callable[..., torch.nn.Module],
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
@@ -220,7 +220,7 @@ class DQNLearner(BaseLearner):
         self.max_grad_norm = max_grad_norm
 
         # Initialize online network and target network
-        network_kwargs = dict(network_kwargs or {})
+        network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = network_builder(
             state_dim=state_dim,
@@ -366,7 +366,7 @@ class DeterministicLearner(BaseLearner):
         self,
         state_dim: int | tuple[int, int, int],
         action_dim: int,
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
@@ -395,8 +395,7 @@ class DeterministicLearner(BaseLearner):
         self.tau = tau
 
         # Initialize actor and target actor
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
         actor_layer_type = actor_kwargs.pop("layer_type")
         actor = DeterministicActorNetwork(
             state_dim=state_dim,
@@ -419,7 +418,7 @@ class DeterministicLearner(BaseLearner):
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
 
         # Initialize critics and their target networks
-        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
+        critic_kwargs = network_kwargs["critic"].copy()
         critic_layer_type = critic_kwargs.pop("layer_type")
         for name in critic_names:
             critic = QCriticNetwork(
@@ -507,8 +506,8 @@ class StochasticLearner(BaseLearner):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
         network_kwargs: Keyword arguments used to build the networks.
+        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         ent_coef: Entropy regularization coefficient used to encourage exploration.
@@ -528,8 +527,8 @@ class StochasticLearner(BaseLearner):
         self,
         state_dim: int | tuple[int, int, int],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
-        network_kwargs: dict | None = None,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         ent_coef: float = 0.02,
@@ -562,9 +561,8 @@ class StochasticLearner(BaseLearner):
         self.max_grad_norm = max_grad_norm
 
         # Initialize actor and critic networks
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
-        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
+        critic_kwargs = network_kwargs["critic"].copy()
         actor_layer_type = actor_kwargs.pop("layer_type")
         critic_layer_type = critic_kwargs.pop("layer_type")
         log_std_min = actor_kwargs.pop("log_std_min", -20.0)

@@ -16,8 +16,8 @@ class Learner(DQNLearner):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
         network_kwargs: Keyword arguments used to build the network.
+        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         tau: Soft update coefficient for target network.
@@ -36,8 +36,8 @@ class Learner(DQNLearner):
         self,
         state_dim: int | tuple[int, int, int],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
-        network_kwargs: dict | None = None,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,

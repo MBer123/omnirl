@@ -106,10 +106,10 @@ class DQNPolicy(EpsilonGreedyPolicy):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
+        network_kwargs: Keyword arguments used to build the Q-network.
         is_continuous: Whether the action space is continuous.
         action_low: Lower bounds of the continuous action space.
         action_high: Upper bounds of the continuous action space.
-        network_kwargs: Keyword arguments used to build the Q-network.
         epsilon_start: Initial epsilon for epsilon-greedy exploration.
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
@@ -122,10 +122,10 @@ class DQNPolicy(EpsilonGreedyPolicy):
         self,
         state_dim: int | tuple[int, ...],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
-        network_kwargs: dict | None = None,
         epsilon_start: float = 1.0,
         epsilon_end: float = 0.01,
         decay_steps: int = 100000,
@@ -137,7 +137,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
 
         # Initialize online network
-        network_kwargs = dict(network_kwargs or {})
+        network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = DeepQNetwork(
             state_dim=state_dim,
@@ -186,10 +186,10 @@ class DeterministicPolicy(BasePolicy):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
+        network_kwargs: Keyword arguments used to build the actor network.
         is_continuous: Whether the action space is continuous.
         action_low: Lower bounds of the continuous action space.
         action_high: Upper bounds of the continuous action space.
-        network_kwargs: Keyword arguments used to build the actor network.
         action_noise: Standard deviation of Gaussian exploration noise.
         random_warmup: Whether fresh training uses random warm-up actions.
         use_cuda_graph: Capture and replay the feedforward actor on CUDA.
@@ -200,10 +200,10 @@ class DeterministicPolicy(BasePolicy):
         self,
         state_dim: int | tuple[int, ...],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
-        network_kwargs: dict | None = None,
         action_noise: float = 0.1,
         random_warmup: bool = True,
         use_cuda_graph: bool = False,
@@ -227,8 +227,7 @@ class DeterministicPolicy(BasePolicy):
 
         # Initialize online network
         self.version = -1
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
         layer_type = actor_kwargs.pop("layer_type")
 
         actor = DeterministicActorNetwork(
@@ -293,10 +292,10 @@ class StochasticPolicy(BasePolicy):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
+        network_kwargs: Keyword arguments used to build the actor network.
         is_continuous: Whether the action space is continuous.
         action_low: Lower bounds of the continuous action space.
         action_high: Upper bounds of the continuous action space.
-        network_kwargs: Keyword arguments used to build the actor network.
         use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
     """
@@ -305,10 +304,10 @@ class StochasticPolicy(BasePolicy):
         self,
         state_dim: int | tuple[int, ...],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
-        network_kwargs: dict | None = None,
         use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
@@ -330,8 +329,7 @@ class StochasticPolicy(BasePolicy):
 
         # Initialize actor network
         self.version = -1
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
         layer_type = actor_kwargs.pop("layer_type")
         log_std_min = actor_kwargs.pop("log_std_min", -20.0)
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)

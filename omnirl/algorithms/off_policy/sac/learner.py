@@ -22,8 +22,8 @@ class Learner(BaseLearner):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
         network_kwargs: Keyword arguments used to build the networks.
+        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         tau: Soft update coefficient for target networks.
@@ -44,8 +44,8 @@ class Learner(BaseLearner):
         self,
         state_dim: int | tuple[int, int, int],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
-        network_kwargs: dict | None = None,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
@@ -83,9 +83,8 @@ class Learner(BaseLearner):
             self.target_entropy = target_entropy
 
         # Initialize online network and target network
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
-        critic_kwargs = dict(network_kwargs.get("critic", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
+        critic_kwargs = network_kwargs["critic"].copy()
         actor_layer_type = actor_kwargs.pop("layer_type")
         critic_layer_type = critic_kwargs.pop("layer_type")
         log_std_min = actor_kwargs.pop("log_std_min", -20.0)

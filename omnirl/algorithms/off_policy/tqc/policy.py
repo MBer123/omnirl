@@ -13,10 +13,10 @@ class Policy(BasePolicy):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
+        network_kwargs: Keyword arguments used to build the actor network.
         is_continuous: Whether the action space is continuous.
         action_low: Lower bounds of the continuous action space.
         action_high: Upper bounds of the continuous action space.
-        network_kwargs: Keyword arguments used to build the actor network.
         random_warmup: Whether fresh training uses random warm-up actions.
         use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
@@ -26,10 +26,10 @@ class Policy(BasePolicy):
         self,
         state_dim: int | tuple[int, ...],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
-        network_kwargs: dict | None = None,
         random_warmup: bool = True,
         use_cuda_graph: bool = False,
         device: str = "cpu",
@@ -51,8 +51,7 @@ class Policy(BasePolicy):
 
         # Initialize online network
         self.version = -1
-        network_kwargs = dict(network_kwargs or {})
-        actor_kwargs = dict(network_kwargs.get("actor", network_kwargs))
+        actor_kwargs = network_kwargs["actor"].copy()
         layer_type = actor_kwargs.pop("layer_type")
         log_std_min = actor_kwargs.pop("log_std_min", -20.0)
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)

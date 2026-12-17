@@ -180,7 +180,7 @@ class StructureTest(unittest.TestCase):
                         "policy": module.Policy,
                     }
                     for name, component in components.items():
-                        kwargs = set(agent.get(name) or {})
+                        kwargs = set(agent.get(name, {}))
                         params = set(inspect.signature(component.__init__).parameters)
                         self.assertLessEqual(kwargs, params)
                 else:
@@ -200,7 +200,7 @@ class StructureTest(unittest.TestCase):
                     self.assertLessEqual(set(runtime), roles | {"seed"})
                     self.assertIn("runner", runtime)
                     for role in roles:
-                        fields = set(runtime.get(role) or {})
+                        fields = set(runtime.get(role, {}))
                         self.assertLessEqual(fields, runner_params)
                     seed_fields = set(runtime.get("seed", {}))
                     allowed_seed_fields = {"learner", "sampler", "evaluator"}
@@ -371,7 +371,7 @@ class StructureTest(unittest.TestCase):
                     runner_kwargs = {
                         "agent": agent,
                         "environment": environment,
-                        "agent_config": {},
+                        "agent_config": {"network": {"layer_type": "MLP"}},
                         "env_config": {
                             "backend": {"game": "example"},
                             "collection": {"random_start": True},

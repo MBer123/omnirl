@@ -16,8 +16,8 @@ class Learner(StochasticLearner):
     Args:
         state_dim: Dimension of the environment state space.
         action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
         network_kwargs: Keyword arguments used to build the networks.
+        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         lambda_: GAE lambda used for generalized advantage estimation.
@@ -42,8 +42,8 @@ class Learner(StochasticLearner):
         self,
         state_dim: int | tuple[int, int, int],
         action_dim: int,
+        network_kwargs: dict,
         is_continuous: bool = False,
-        network_kwargs: dict | None = None,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         lambda_: float = 0.95,

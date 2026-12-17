@@ -129,7 +129,7 @@ class Runner:
         learner_kwargs = agent_config.get("learner", {})
         memory_kwargs = agent_config.get("memory", {})
         policy_kwargs = agent_config.get("policy", {})
-        network_kwargs = agent_config.get("network", {})
+        network_kwargs = agent_config["network"]
 
         # Initialize memory
         memory_kwargs = memory_kwargs.copy()
