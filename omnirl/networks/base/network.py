@@ -4,7 +4,7 @@ import torch.nn as nn
 
 from omnirl.utils import tree_map
 
-from .core import CNN, LSTM, MLP, ResNet
+from .core import CNN, LSTM, MLP, ImpalaCNN, ResNet
 
 
 class Network(nn.Module, ABC):
@@ -32,6 +32,8 @@ class Network(nn.Module, ABC):
             self.layers = MLP(state_dim, **network_kwargs)
         elif layer_type == "CNN":
             self.layers = CNN(state_dim, **network_kwargs)
+        elif layer_type in {"IMPALA_CNN", "IMPALA-CNN", "IMPALACNN"}:
+            self.layers = ImpalaCNN(state_dim, **network_kwargs)
         elif layer_type == "RESNET":
             self.layers = ResNet(state_dim, **network_kwargs)
         elif layer_type == "LSTM":

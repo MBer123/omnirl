@@ -14,7 +14,7 @@ from omnirl.networks import (
     StochasticActorNetwork,
     ValueCriticNetwork,
 )
-from omnirl.networks.base.core import CNN, MLP, ResNet
+from omnirl.networks.base.core import CNN, MLP, ImpalaCNN, ResNet
 
 
 class NetworkTest(unittest.TestCase):
@@ -298,6 +298,46 @@ class NetworkTest(unittest.TestCase):
 
         self.assertTrue(torch.allclose(q_values, expected_q_values))
         self.assertTrue(torch.allclose(mean_q_values, state_values))
+
+    def test_impala_cnn_features_and_gradients(self):
+        state_dim = (64, 64, 3)
+        images = torch.randint(256, (2, *state_dim), dtype=torch.uint8)
+        encoder = ImpalaCNN(state_dim)
+        features = encoder(images / 255.0)
+        self.assertEqual(encoder.output_dim, 256)
+        self.assertEqual(features.shape, (2, 256))
+        self.assertEqual(encoder.projection[0].in_features, 32 * 8 * 8)
+
+        raw_encoder = ImpalaCNN(state_dim, normalize_images=True)
+        raw_encoder.load_state_dict(encoder.state_dict())
+        torch.testing.assert_close(raw_encoder(images), features)
+
+        features.sum().backward()
+        gradient = encoder.stages[0][0].weight.grad
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(gradient.abs().sum().item(), 0)
+
+    def test_impala_cnn_network_outputs(self):
+        state_dim = (15, 17, 6)
+        states = torch.rand(2, *state_dim)
+        network_kwargs = {
+            "stage_channels": (4, 8),
+            "blocks_per_stage": (1, 2),
+            "impala_hidden_dims": (16, 8),
+        }
+        feature_kwargs = {"state_dim": state_dim, "network_kwargs": network_kwargs}
+        network_cases = (
+            (StochasticActorNetwork, "IMPALA_CNN", {"action_dim": 3}, (2, 3)),
+            (ValueCriticNetwork, "IMPALA-CNN", {}, (2, 1)),
+            (DeepQNetwork, "ImpalaCNN", {"action_dim": 3}, (2, 3)),
+        )
+        for network_cls, layer_type, kwargs, shape in network_cases:
+            with self.subTest(network=network_cls.__name__):
+                model_kwargs = {**feature_kwargs, "layer_type": layer_type, **kwargs}
+                network = network_cls(**model_kwargs)
+                self.assertIsInstance(network.layers, ImpalaCNN)
+                self.assertEqual(network.layers.output_dim, 8)
+                self.assertEqual(network(states).shape, shape)
 
     def test_resnet_network_outputs(self):
         state_dim = (32, 32, 3)
