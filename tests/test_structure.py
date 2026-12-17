@@ -109,6 +109,16 @@ class StructureTest(unittest.TestCase):
                 self.assertEqual(train["evaluator"]["num_envs_per_evaluator"], 1)
                 self.assertEqual(evaluation["evaluator"]["num_envs_per_evaluator"], 1)
 
+    def test_procgen_ppo_image_normalization(self):
+        paths = list((CONFIG_ROOT / "procgen").glob("*/ppo.yaml"))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(config=str(path)):
+                agent = yaml.safe_load(path.read_text(encoding="utf-8"))
+                network = agent["modules"]["network"]
+                self.assertEqual(network["layer_type"], "IMPALA_CNN")
+                self.assertIs(network["normalize_images"], True)
+
     def test_config_module_paths(self):
         paths = list(CONFIG_ROOT.rglob("*.yaml"))
         self.assertTrue(paths)
@@ -160,7 +170,8 @@ class StructureTest(unittest.TestCase):
                         for network_part in network_parts:
                             self.assertIn("layer_type", network_part)
                             layer_type = network_part["layer_type"]
-                            self.assertIn(layer_type, {"MLP", "CNN", "RESNET"})
+                            valid_types = {"MLP", "CNN", "IMPALA_CNN", "RESNET"}
+                            self.assertIn(layer_type, valid_types)
 
                     module = importlib.import_module(config["agent"]["module"])
                     components = {

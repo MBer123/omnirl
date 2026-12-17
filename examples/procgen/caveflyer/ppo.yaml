@@ -23,9 +23,8 @@ modules:
     use_cuda_graph: false
 
   network:
-    layer_type: RESNET
-    stem_channels: 16
+    layer_type: IMPALA_CNN
     stage_channels: [16, 32, 32]
     blocks_per_stage: [2, 2, 2]
-    resnet_hidden_dims: [256]
-    normalize_images: false
+    impala_hidden_dims: [256]
+    normalize_images: true

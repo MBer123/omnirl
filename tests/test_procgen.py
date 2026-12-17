@@ -60,7 +60,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         spec = EnvProvider.get_spec(self.config)
         env_spec = {"state_dim": (2, 3, 6), "action_dim": 15, "is_continuous": False}
         self.assertEqual(spec["env_spec"], env_spec)
-        self.assertEqual(spec["state_spec"], {**env_spec, "state_dtype": np.float32})
+        self.assertEqual(spec["state_spec"], {**env_spec, "state_dtype": np.uint8})
         action_spec = {**env_spec, "action_low": None, "action_high": None}
         self.assertEqual(spec["action_spec"], action_spec)
 
@@ -91,7 +91,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
             "next_states": [[3, 4], [4, 5], [3, 4]],
         }
         for name, pixels in frames.items():
-            channels = np.repeat(pixels, 3, axis=-1).astype(np.float32) / 255.0
+            channels = np.repeat(pixels, 3, axis=-1).astype(np.uint8)
             expected = channels.reshape(1, 3, 1, 1, 6)
             expected = np.broadcast_to(expected, (2, 3, 2, 3, 6))
             np.testing.assert_array_equal(rollout[name], expected, strict=True)
@@ -109,7 +109,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         env = EnvProvider.build(self.config)
         self.addCleanup(env.close)
         env.reset()
-        frame = np.full((2, 3, 3), 40, dtype=np.uint8)
+        frame = np.full((2, 3, 3), 255, dtype=np.uint8)
         info = {"prev_level_complete": 0, "prev_level_seed": 3, "level_seed": 4}
         step_result = (frame, 2.0, np.bool_(True), info)
         with patch.object(env.env, "step", return_value=step_result):
@@ -118,7 +118,8 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         self.assertIs(truncated, False)
         self.assertEqual(step_info, info)
         self.assertEqual(reward, 2.0)
-        np.testing.assert_array_equal(observation[..., 3:], frame / np.float32(255))
+        self.assertTrue(env.observation_space.contains(observation))
+        np.testing.assert_array_equal(observation[..., 3:], frame, strict=True)
 
     def test_exploration_uses_one_fixed_level_for_collection_and_evaluation(self):
         self.config["distribution_mode"] = "exploration"
@@ -136,7 +137,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         env = EnvProvider.build(self.config, role="collection")
         self.addCleanup(env.close)
         shape = spec["env_spec"]["state_dim"]
-        expected = np.full(shape, fixed_level / 255, dtype=np.float32)
+        expected = np.full(shape, fixed_level, dtype=np.uint8)
         for options in (None, {"start_level": 20}):
             observation, _ = env.reset(seed=7, options=options)
             np.testing.assert_array_equal(observation, expected, strict=True)
@@ -163,6 +164,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
 
         def choose_action(observations):
             self.assertEqual(observations.shape[1:], (2, 3, 6))
+            self.assertEqual(observations.dtype, np.uint8)
             return {"env_action": np.zeros(len(observations), dtype=np.int64)}
 
         policy.choose_action.side_effect = choose_action

@@ -11,7 +11,7 @@ from omnirl.envs.base import BaseEnv, BaseEnvProvider
 
 class EnvAdapter(BaseEnv):
     """
-    Adapt a Procgen game and stack normalized RGB frames along the channel axis.
+    Adapt a Procgen game and stack raw RGB frames along the channel axis.
 
     Args:
         env_id: Registered environment ID.
@@ -67,11 +67,11 @@ class EnvAdapter(BaseEnv):
 
     @cached_property
     def observation_space(self):
-        """Return the observation space for channel-stacked RGB frames in [0, 1]."""
+        """Return the observation space for stacked uint8 RGB frames in [0, 255]."""
         env = self._get_env()
         height, width, channels = env.observation_space.shape
         shape = (height, width, channels * self.frames.maxlen)
-        return spaces.Box(0.0, 1.0, shape=shape, dtype=np.float32)
+        return spaces.Box(0, 255, shape=shape, dtype=np.uint8)
 
     @property
     def action_space(self):
@@ -94,17 +94,15 @@ class EnvAdapter(BaseEnv):
             self.env = self._make_env(level=level, seed=seed)
             self._level = level
 
-        obs = self._get_env().reset()
-        frame = obs.astype(np.float32) / 255.0
+        frame = self._get_env().reset()
         self.frames.clear()
         self.frames.extend([frame] * self.frames.maxlen)
         self._episode_active = True
         return np.concatenate(self.frames, axis=-1), {}
 
     def step(self, action):
-        """Convert the legacy Gym step and append its normalized RGB frame."""
-        obs, reward, done, info = self.env.step(action)
-        frame = obs.astype(np.float32) / 255.0
+        """Convert the legacy Gym step and append its raw RGB frame."""
+        frame, reward, done, info = self.env.step(action)
         self.frames.append(frame)
         self._episode_active = not done
         observation = np.concatenate(self.frames, axis=-1)
