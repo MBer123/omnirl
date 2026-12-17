@@ -544,7 +544,7 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
                 alpha = log_alpha.exp()
                 critics = (learner.critic_1, learner.critic_2)
                 targets = (learner.target_critic_1, learner.target_critic_2)
-                batch = dict(self.batch)
+                batch = self.batch.copy()
                 if continuous:
                     features = batch["states"] / 5
                     batch["actions"] = np.concatenate((features, -features), axis=-1)
@@ -1117,7 +1117,7 @@ class RuntimeTest(unittest.TestCase):
             ppo = PPOLearner.remote(**ppo_kwargs)
             impala = ImpalaLearner.remote(**actor_critic_kwargs)
 
-            continuous_batch = dict(replay_batch)
+            continuous_batch = replay_batch.copy()
             continuous_actions = np.random.uniform(-1, 1, size=(8, 2))
             continuous_batch["actions"] = continuous_actions.astype(np.float32)
             continuous_kwargs = {

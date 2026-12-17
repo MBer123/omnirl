@@ -24,7 +24,7 @@ class Network(nn.Module, ABC):
         network_kwargs: dict | None = None,
     ):
         super().__init__()
-        network_kwargs = dict(network_kwargs or {})
+        network_kwargs = network_kwargs or {}
         layer_type = layer_type.upper()
         self.recurrent = False
 

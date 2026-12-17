@@ -77,9 +77,10 @@ class RolloutBuffer(BaseBuffer):
         self.terminal_memory[start:end] = rollout["terminals"][:size]
         self.done_memory[start:end] = rollout["dones"][:size]
 
-        extra_data = dict(rollout["extra_data"])
+        extra_data = rollout["extra_data"]
         initial_states = rollout.get("initial_hidden_states")
         if initial_states is not None:
+            extra_data = extra_data.copy()
             extra_data["initial_hidden_states"] = initial_states
 
         def store(memory, values):
