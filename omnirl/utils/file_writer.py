@@ -16,20 +16,14 @@ class _CSVStream:
 
         file_exists = os.path.exists(path)
         file_nonempty = file_exists and os.path.getsize(path) > 0
-
         if file_nonempty:
-            with open(path, "r", newline="", encoding="utf-8") as fp:
-                reader = csv.DictReader(fp)
+            with open(path, "r", newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
                 self.fieldnames = list(reader.fieldnames or [])
 
-        self.fp = open(path, "a", newline="", encoding="utf-8")
-
+        self.f = open(path, "a", newline="", encoding="utf-8")
         if self.fieldnames:
-            self.writer = csv.DictWriter(
-                self.fp,
-                fieldnames=self.fieldnames,
-                extrasaction="ignore",
-            )
+            self.writer = csv.DictWriter(self.f, self.fieldnames, extrasaction="ignore")
 
     def write(self, row):
         """Write one row of metrics into the CSV file."""
@@ -37,22 +31,17 @@ class _CSVStream:
             return
 
         clean_row = {k: v for k, v in row.items()}
-
         if self.fieldnames is None:
             self.fieldnames = list(clean_row.keys())
-            self.writer = csv.DictWriter(
-                self.fp,
-                fieldnames=self.fieldnames,
-                extrasaction="ignore",
-            )
+            self.writer = csv.DictWriter(self.f, self.fieldnames, extrasaction="ignore")
             self.writer.writeheader()
 
         self.writer.writerow({k: clean_row.get(k, "") for k in self.fieldnames})
-        self.fp.flush()
+        self.f.flush()
 
     def close(self):
         """Close the underlying CSV file stream."""
-        self.fp.close()
+        self.f.close()
 
 
 class FileWriter:
@@ -64,13 +53,8 @@ class FileWriter:
         log_name: File name of the metrics CSV.
     """
 
-    def __init__(
-        self,
-        ckpt_dir: str,
-        log_name: str = "log.csv",
-    ):
+    def __init__(self, ckpt_dir: str, log_name: str = "log.csv"):
         os.makedirs(ckpt_dir, exist_ok=True)
-
         self.log_stream = _CSVStream(os.path.join(ckpt_dir, log_name))
 
     def write(self, row):
