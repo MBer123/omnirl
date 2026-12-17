@@ -1,7 +1,6 @@
 agent:
   module: omnirl.algorithms.off_policy.impala
 
-modules:
   learner:
     gamma: 0.99
     ent_coef: 0.02

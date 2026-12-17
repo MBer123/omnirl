@@ -77,19 +77,19 @@ class StructureTest(unittest.TestCase):
                 agent = yaml.safe_load(agent_path.read_text(encoding="utf-8"))
                 train = yaml.safe_load(train_path.read_text(encoding="utf-8"))
                 evaluation = yaml.safe_load(evaluation_path.read_text(encoding="utf-8"))
-                modules = agent["modules"]
-                train_runner = train["runner"]
-                evaluation_runner = evaluation["runner"]
-                self.assertEqual(agent["agent"]["module"], ALGORITHMS["ppo"])
-                batch_size = modules["memory"]["batch_size"]
-                fragment_length = train["sampler"]["collection_fragment_length"]
+                agent_config = agent["agent"]
+                runtime = train["runtime"]
+                eval_runtime = evaluation["runtime"]
+                self.assertEqual(agent_config["module"], ALGORITHMS["ppo"])
+                batch_size = agent_config["memory"]["batch_size"]
+                fragment_length = runtime["sampler"]["collection_fragment_length"]
                 self.assertGreaterEqual(batch_size, fragment_length)
                 image_input = category == "atari" or example_dir.name == "car_racing"
                 layer_type = "CNN" if image_input else "MLP"
                 for component in ("actor", "critic"):
-                    network = modules["network"][component]
+                    network = agent_config["network"][component]
                     self.assertEqual(network["layer_type"], layer_type)
-                env_id = train["env"]["id"]
+                env_id = train["env"]["backend"]["id"]
                 game, version = env_id.split("/")[-1].rsplit("-v", 1)
                 self.assertEqual(game.lower(), example_dir.name.replace("_", ""))
                 if category == "jax":
@@ -100,14 +100,15 @@ class StructureTest(unittest.TestCase):
                     self.assertEqual(version, "5")
                 self.assertEqual(train["env"]["module"], "omnirl.envs.gymnasium")
                 self.assertEqual(evaluation["env"], train["env"])
-                expected_ckpt_dir = train_runner["ckpt_dir"]
+                expected_ckpt_dir = runtime["runner"]["ckpt_dir"]
                 self.assertNotIn(expected_ckpt_dir, checkpoint_dirs)
                 checkpoint_dirs.add(expected_ckpt_dir)
+                evaluation_runner = eval_runtime["runner"]
                 self.assertEqual(evaluation_runner["ckpt_dir"], expected_ckpt_dir)
-                expected_model = f"agent_{train['learner']['max_updates']}.pth"
+                expected_model = f"agent_{runtime['learner']['max_updates']}.pth"
                 self.assertEqual(evaluation_runner["eval_model"], expected_model)
-                self.assertEqual(train["evaluator"]["num_envs_per_evaluator"], 1)
-                self.assertEqual(evaluation["evaluator"]["num_envs_per_evaluator"], 1)
+                self.assertEqual(runtime["evaluator"]["num_envs_per_evaluator"], 1)
+                self.assertEqual(eval_runtime["evaluator"]["num_envs_per_evaluator"], 1)
 
     def test_procgen_ppo_image_normalization(self):
         paths = list((CONFIG_ROOT / "procgen").glob("*/ppo.yaml"))
@@ -124,10 +125,8 @@ class StructureTest(unittest.TestCase):
         self.assertTrue(paths)
         evaluation_kwargs = dict(env_builder=Mock(), seed=7, num_envs=2)
         collection_kwargs = {**evaluation_kwargs, "vector_mode": "sync"}
-        loop_kwargs = {
-            BaseCollectionLoop: collection_kwargs,
-            BaseEvaluationLoop: evaluation_kwargs,
-        }
+        inspect.signature(BaseCollectionLoop).bind(**collection_kwargs)
+        inspect.signature(BaseEvaluationLoop).bind(**evaluation_kwargs)
 
         for path in paths:
             with self.subTest(config=str(path)):
@@ -137,15 +136,12 @@ class StructureTest(unittest.TestCase):
                 if "agent" in config:
                     importlib.import_module(config["agent"]["module"])
                 else:
-                    environment = importlib.import_module(config["env"]["module"])
-                    loop_kwargs[environment.CollectionLoop] = collection_kwargs
-                    loop_kwargs[environment.EvaluationLoop] = evaluation_kwargs
-
-        for loop_cls, kwargs in loop_kwargs.items():
-            with self.subTest(loop=loop_cls):
-                signature = inspect.signature(loop_cls)
-                self.assertEqual(set(signature.parameters), set(kwargs))
-                signature.bind(**kwargs)
+                    env = config["env"]
+                    environment = importlib.import_module(env["module"])
+                    collection = inspect.signature(environment.CollectionLoop)
+                    evaluation = inspect.signature(environment.EvaluationLoop)
+                    collection.bind(**collection_kwargs, **env.get("collection", {}))
+                    evaluation.bind(**evaluation_kwargs, **env.get("evaluation", {}))
 
     def test_config_fields(self):
         runner_params = set(inspect.signature(Runner.__init__).parameters)
@@ -156,13 +152,17 @@ class StructureTest(unittest.TestCase):
                     config = yaml.safe_load(file)
 
                 if "agent" in config:
-                    self.assertEqual(set(config), {"agent", "modules"})
-                    self.assertEqual(set(config["agent"]), {"module"})
-                    module_names = set(config["modules"])
-                    allowed_modules = {"learner", "memory", "policy", "network"}
-                    self.assertLessEqual(module_names, allowed_modules)
+                    if "modules" in config:
+                        self.assertEqual(set(config), {"agent", "modules"})
+                        self.assertEqual(set(config["agent"]), {"module"})
+                        agent = config["modules"]
+                    else:
+                        self.assertEqual(set(config), {"agent"})
+                        agent = config["agent"]
+                    fields = {"learner", "memory", "policy", "network"}
+                    self.assertLessEqual(set(agent) - {"module"}, fields)
 
-                    network = config["modules"].get("network")
+                    network = agent.get("network")
                     if network:
                         network_parts = [network]
                         if "actor" in network:
@@ -180,28 +180,29 @@ class StructureTest(unittest.TestCase):
                         "policy": module.Policy,
                     }
                     for name, component in components.items():
-                        kwargs = set((config["modules"].get(name) or {}).keys())
+                        kwargs = set(agent.get(name) or {})
                         params = set(inspect.signature(component.__init__).parameters)
                         self.assertLessEqual(kwargs, params)
                 else:
-                    allowed_fields = {
-                        "env",
-                        "runner",
-                        "learner",
-                        "sampler",
-                        "evaluator",
-                        "memory",
-                        "seed",
-                    }
-                    self.assertLessEqual(set(config), allowed_fields)
-                    env_fields = set(config["env"])
-                    self.assertIn("module", env_fields)
-                    self.assertNotIn("role", env_fields)
-                    self.assertLessEqual(set(config["runner"]), runner_params)
-                    for role in ("learner", "sampler", "evaluator", "memory"):
-                        fields = set(config.get(role) or {})
+                    env = config["env"]
+                    self.assertIn("module", env)
+                    if "runtime" in config:
+                        self.assertEqual(set(config), {"env", "runtime"})
+                        fields = {"module", "backend", "collection", "evaluation"}
+                        self.assertLessEqual(set(env), fields)
+                        self.assertNotIn("role", env["backend"])
+                        runtime = config["runtime"]
+                    else:
+                        self.assertNotIn("role", env)
+                        runtime = dict(config)
+                        runtime.pop("env")
+                    roles = {"runner", "learner", "sampler", "evaluator", "memory"}
+                    self.assertLessEqual(set(runtime), roles | {"seed"})
+                    self.assertIn("runner", runtime)
+                    for role in roles:
+                        fields = set(runtime.get(role) or {})
                         self.assertLessEqual(fields, runner_params)
-                    seed_fields = set(config.get("seed", {}))
+                    seed_fields = set(runtime.get("seed", {}))
                     allowed_seed_fields = {"learner", "sampler", "evaluator"}
                     self.assertLessEqual(seed_fields, allowed_seed_fields)
 
@@ -212,14 +213,15 @@ class StructureTest(unittest.TestCase):
             runner_config = yaml.safe_load(file)
         with (example_dir / "ppo.yaml").open("r", encoding="utf-8") as file:
             agent_config = yaml.safe_load(file)
-        runner_config["learner"]["learner_device"] = "gpu"
-        runner_config["memory"]["num_buffers"] = 2
-        runner_config["sampler"].update(
+        runtime = runner_config["runtime"]
+        runtime["learner"]["learner_device"] = "gpu"
+        runtime["memory"]["num_buffers"] = 2
+        runtime["sampler"].update(
             collection_fragment_length=8,
             num_sampler_gpus=2,
             num_samplers_per_gpu=4,
         )
-        evaluator_config = runner_config["evaluator"]
+        evaluator_config = runtime["evaluator"]
         evaluator_config.update(
             num_envs_per_evaluator=4,
             num_evaluator_gpus=1,
@@ -235,9 +237,9 @@ class StructureTest(unittest.TestCase):
 
         self.assertIs(captured_kwargs["agent"], agent)
         self.assertIs(captured_kwargs["environment"], environment)
-        expected_env_config = {"id": "CartPole-v1", "render_mode": None}
-        self.assertEqual(captured_kwargs["env_config"], expected_env_config)
-        self.assertEqual(captured_kwargs["agent_config"], agent_config["modules"])
+        expected_backend = {"id": "CartPole-v1", "render_mode": None}
+        self.assertEqual(captured_kwargs["env_config"]["backend"], expected_backend)
+        self.assertEqual(captured_kwargs["agent_config"], agent_config["agent"])
         self.assertEqual(captured_kwargs["num_learners"], 1)
         self.assertEqual(captured_kwargs["num_samplers"], 1)
         self.assertEqual(captured_kwargs["num_envs_per_sampler"], 8)
@@ -261,7 +263,7 @@ class StructureTest(unittest.TestCase):
             "weight_publish_interval": 1,
             "learner_device": "gpu",
         }
-        self.assertEqual(runner_config["learner"], expected_learner_config)
+        self.assertEqual(runtime["learner"], expected_learner_config)
 
     @patch.dict("os.environ")
     def test_training_entry_saves_run_config(self):
@@ -289,7 +291,7 @@ class StructureTest(unittest.TestCase):
     def test_evaluation_config_loading(self):
         config_path = CARTPOLE_DIR / "test.yaml"
         runner_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-        runner_args = (object(), object(), runner_config, {"modules": {}})
+        runner_args = (object(), object(), runner_config, {"agent": {}})
 
         with patch.object(Runner, "__init__", return_value=None) as init:
             Runner.from_config(*runner_args)
@@ -370,7 +372,11 @@ class StructureTest(unittest.TestCase):
                         "agent": agent,
                         "environment": environment,
                         "agent_config": {},
-                        "env_config": {},
+                        "env_config": {
+                            "backend": {"game": "example"},
+                            "collection": {"random_start": True},
+                            "evaluation": {"num_levels": 10},
+                        },
                         "num_learners": 2,
                         "num_samplers": 5,
                         "num_evaluators": 3,
@@ -385,6 +391,21 @@ class StructureTest(unittest.TestCase):
                     if device is None:
                         runner_kwargs.pop("learner_device")
                     runner = Runner(**runner_kwargs)
+                    provider = environment.EnvProvider
+                    backend = runner_kwargs["env_config"]["backend"]
+                    provider.get_spec.assert_called_once_with(backend)
+                    create_sampler = mocks["Sampler"].options.return_value.remote
+                    collection_loop = environment.CollectionLoop
+                    collection_loop.assert_not_called()
+                    for call in create_sampler.call_args_list:
+                        call.kwargs["collection_builder"]()
+                        kwargs = collection_loop.call_args.kwargs
+                        self.assertTrue(kwargs["random_start"])
+                        self.assertNotIn("num_levels", kwargs)
+                        kwargs["env_builder"]()
+                        provider.build.assert_called_with(
+                            backend_kwargs=backend, role="collection"
+                        )
                     create_evaluator = mocks["Evaluator"].options.return_value.remote
                     evaluation_loop = environment.EvaluationLoop
                     evaluation_loop.assert_not_called()
@@ -395,9 +416,12 @@ class StructureTest(unittest.TestCase):
                         kwargs = evaluation_loop.call_args.kwargs
                         self.assertEqual(kwargs["num_envs"], 4)
                         self.assertEqual(kwargs["seed"], seed)
+                        self.assertEqual(kwargs["num_levels"], 10)
+                        self.assertNotIn("random_start", kwargs)
                         kwargs["env_builder"]()
-                        build_env = environment.EnvProvider.build
-                        build_env.assert_called_with(env_config={}, role="evaluation")
+                        provider.build.assert_called_with(
+                            backend_kwargs=backend, role="evaluation"
+                        )
                     bundle_specs, sampler_indices, evaluator_indices = expected
                     bundles = []
                     for cpus, gpus in bundle_specs:
@@ -517,11 +541,13 @@ class StructureTest(unittest.TestCase):
         runner_config = {
             "env": {
                 "module": "omnirl.envs.example",
-                "game": "example",
-                "custom_option": 42,
-            }
+                "backend": {"game": "example", "custom_option": 42},
+                "collection": {"random_start": True},
+                "evaluation": {"num_levels": 10},
+            },
+            "runtime": {"runner": {}},
         }
-        agent_config = {"modules": {}}
+        agent_config = {"agent": {}}
         agent = object()
         environment = object()
 
@@ -530,8 +556,7 @@ class StructureTest(unittest.TestCase):
             Runner.from_config(*runner_args)
         captured_kwargs = init.call_args.kwargs
 
-        expected_env_config = {"game": "example", "custom_option": 42}
-        self.assertEqual(captured_kwargs["env_config"], expected_env_config)
+        self.assertEqual(captured_kwargs["env_config"], runner_config["env"])
 
     def test_network_location(self):
         network_files = list(Path("omnirl/algorithms").rglob("network.py"))

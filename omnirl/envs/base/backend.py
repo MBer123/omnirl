@@ -47,12 +47,12 @@ class BaseEnvProvider(ABC):
 
     @staticmethod
     @abstractmethod
-    def build(env_config: dict, role: str | None = None) -> BaseEnv:
+    def build(backend_kwargs: dict, role: str | None = None) -> BaseEnv:
         """Build an environment for the requested role."""
         raise NotImplementedError
 
     @classmethod
     @abstractmethod
-    def get_spec(cls, env_config: dict) -> dict:
+    def get_spec(cls, backend_kwargs: dict) -> dict:
         """Return env_spec, state_spec and action_spec for an environment."""
         raise NotImplementedError

@@ -1,7 +1,6 @@
 agent:
   module: omnirl.algorithms.on_policy.ppo
 
-modules:
   learner:
     gamma: 0.988
     lambda_: 0.928

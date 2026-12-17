@@ -62,21 +62,21 @@ class EnvProvider(BaseEnvProvider):
     """Build and describe Gymnasium environments."""
 
     @staticmethod
-    def build(env_config, role=None):
+    def build(backend_kwargs, role=None):
         """Build a Gymnasium environment for the requested role."""
-        config = dict(env_config)
-        env_id = config.pop("id")
-        render_mode = config.pop("render_mode", None)
+        backend_kwargs = backend_kwargs.copy()
+        env_id = backend_kwargs.pop("id")
+        render_mode = backend_kwargs.pop("render_mode", None)
 
         if role in {"collection", "specification"}:
             render_mode = None
 
-        return EnvAdapter(env_id, render_mode=render_mode, **config)
+        return EnvAdapter(env_id, render_mode=render_mode, **backend_kwargs)
 
     @classmethod
-    def get_spec(cls, env_config):
+    def get_spec(cls, backend_kwargs):
         """Describe an environment without exposing Gymnasium spaces."""
-        env = cls.build(env_config=env_config, role="specification")
+        env = cls.build(backend_kwargs=backend_kwargs, role="specification")
 
         obs_shape = env.observation_space.shape
         state_dim = obs_shape[0] if len(obs_shape) == 1 else obs_shape

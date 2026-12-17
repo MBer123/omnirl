@@ -114,21 +114,25 @@ class Runner:
         self.ckpt_path = os.path.join(ckpt, "checkpoint.ckpt")
         self.fw = FileWriter(ckpt_dir=ckpt, log_name=log_name)
 
-        # Read the environment description through the backend interface
-        env_config = dict(env_config)
+        # Load environment module arguments from config
+        backend_kwargs = env_config.get("backend", {})
+        collection_kwargs = env_config.get("collection", {})
+        evaluation_kwargs = env_config.get("evaluation", {})
         env_provider = environment.EnvProvider
-        env_meta = env_provider.get_spec(env_config)
+        env_build = env_provider.build
+        env_meta = env_provider.get_spec(backend_kwargs)
         env_spec = env_meta["env_spec"]
         state_spec = env_meta["state_spec"]
         action_spec = env_meta["action_spec"]
 
         # Load agent module arguments from config
-        learner_kwargs = dict(agent_config.get("learner") or {})
-        memory_kwargs = dict(agent_config.get("memory") or {})
-        policy_kwargs = dict(agent_config.get("policy") or {})
-        network_kwargs = dict(agent_config.get("network") or {})
+        learner_kwargs = agent_config.get("learner", {})
+        memory_kwargs = agent_config.get("memory", {})
+        policy_kwargs = agent_config.get("policy", {})
+        network_kwargs = agent_config.get("network", {})
 
         # Initialize memory
+        memory_kwargs = memory_kwargs.copy()
         for name in ("batch_size", "max_size", "warmup_size"):
             if name in memory_kwargs:
                 memory_kwargs[name] //= num_buffers
@@ -180,7 +184,7 @@ class Runner:
         # Initialize samplers
         self.samplers = []
         role = "collection"
-        env_builder = partial(env_provider.build, env_config=env_config, role=role)
+        env_builder = partial(env_build, backend_kwargs=backend_kwargs, role=role)
         for i in range(num_samplers):
             device, options = self.resources.get_allocation("sampler", i)
             offset = 1000 + i * num_envs_per_sampler
@@ -191,6 +195,7 @@ class Runner:
                 seed=seed,
                 num_envs=num_envs_per_sampler,
                 vector_mode=vector_mode,
+                **collection_kwargs,
             )
             self.samplers.append(
                 Sampler.options(**options).remote(
@@ -205,7 +210,7 @@ class Runner:
         # Initialize evaluators
         self.evaluators = []
         role = "evaluation"
-        env_builder = partial(env_provider.build, env_config=env_config, role=role)
+        env_builder = partial(env_build, backend_kwargs=backend_kwargs, role=role)
         for i in range(num_evaluators):
             device, options = self.resources.get_allocation("evaluator", i)
             offset = 2000 + i * num_envs_per_evaluator
@@ -215,6 +220,7 @@ class Runner:
                 env_builder=env_builder,
                 seed=seed,
                 num_envs=num_envs_per_evaluator,
+                **evaluation_kwargs,
             )
             self.evaluators.append(
                 Evaluator.options(**options).remote(
@@ -268,25 +274,20 @@ class Runner:
     @classmethod
     def from_config(cls, agent, environment, runner_config, agent_config):
         """Create a Runner instance from parsed configuration dictionaries."""
-        seed_param = runner_config.get("seed", {})
-        env_param = dict(runner_config["env"])
-        env_param.pop("module")
-
-        # Load runner and environment arguments
+        runtime = runner_config["runtime"]
         runner_kwargs = {
             "agent": agent,
             "environment": environment,
-            "agent_config": agent_config["modules"],
-            "env_config": env_param,
-            **runner_config.get("runner", {}),
+            "agent_config": agent_config["agent"],
+            "env_config": runner_config["env"],
         }
 
-        # Load learner, sampler, evaluator, and memory arguments
-        for role in ("learner", "sampler", "evaluator", "memory"):
-            params = dict(runner_config.get(role) or {})
-            runner_kwargs.update(params)
+        # Load runtime arguments
+        for role in ("runner", "learner", "sampler", "evaluator", "memory"):
+            runner_kwargs.update(runtime.get(role) or {})
 
         # Load seed arguments
+        seed_param = runtime.get("seed", {})
         seed_mapping = {
             "learner": "learner_seed",
             "sampler": "sampler_seed",
