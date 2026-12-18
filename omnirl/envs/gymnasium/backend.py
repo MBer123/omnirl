@@ -12,20 +12,18 @@ class EnvAdapter(BaseEnv):
     Build and adapt a Gymnasium environment.
 
     Args:
-        env_id: Registered environment ID.
-        render_mode: Render mode passed to the environment.
+        id: Registered environment ID.
         one_hot_observation: Encode a bounded scalar integer Box as a one-hot vector.
         **kwargs: Additional options passed to gym.make.
     """
 
     def __init__(
         self,
-        env_id: str,
-        render_mode: str | None = None,
+        id: str,
         one_hot_observation: bool = False,
         **kwargs: Any,
     ):
-        env = gym.make(env_id, render_mode=render_mode, **kwargs)
+        env = gym.make(id, **kwargs)
 
         # Support integer Box observations used by JAX CliffWalking
         def to_state_id(obs):
@@ -64,14 +62,11 @@ class EnvProvider(BaseEnvProvider):
     @staticmethod
     def build(backend_kwargs, role=None):
         """Build a Gymnasium environment for the requested role."""
-        backend_kwargs = backend_kwargs.copy()
-        env_id = backend_kwargs.pop("id")
-        render_mode = backend_kwargs.pop("render_mode", None)
-
         if role in {"collection", "specification"}:
-            render_mode = None
+            backend_kwargs = backend_kwargs.copy()
+            backend_kwargs["render_mode"] = None
 
-        return EnvAdapter(env_id, render_mode=render_mode, **backend_kwargs)
+        return EnvAdapter(**backend_kwargs)
 
     @classmethod
     def get_spec(cls, backend_kwargs):
