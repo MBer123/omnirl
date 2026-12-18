@@ -115,7 +115,7 @@ class Runner:
         self.fw = FileWriter(ckpt_dir=ckpt, log_name=log_name)
 
         # Load environment module arguments from config
-        backend_kwargs = env_config.get("backend", {})
+        backend_kwargs = env_config["backend"]
         collection_kwargs = env_config.get("collection", {})
         evaluation_kwargs = env_config.get("evaluation", {})
         env_provider = environment.EnvProvider
@@ -284,7 +284,7 @@ class Runner:
 
         # Load runtime arguments
         for role in ("runner", "learner", "sampler", "evaluator", "memory"):
-            runner_kwargs.update(runtime.get(role) or {})
+            runner_kwargs.update(runtime.get(role, {}))
 
         # Load seed arguments
         seed_param = runtime.get("seed", {})
