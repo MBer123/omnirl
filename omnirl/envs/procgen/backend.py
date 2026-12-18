@@ -1,5 +1,4 @@
 from collections import deque
-from collections.abc import Sequence
 from functools import cached_property
 
 import gym
@@ -14,55 +13,39 @@ class EnvAdapter(BaseEnv):
     Adapt a Procgen game and stack raw RGB frames along the channel axis.
 
     Args:
-        env_id: Registered environment ID.
+        id: Registered environment ID.
         render_mode: Render mode passed to the environment.
         distribution_mode: Procgen level distribution.
         num_stack: Number of RGB frames stacked along the channel axis.
-        train_start_level: First level in the training range.
-        train_num_levels: Number of training levels, or 0 for an unlimited range.
-        eval_start_levels: First level in each evaluation range.
-        eval_num_levels: Number of levels in each evaluation range.
     """
 
     def __init__(
         self,
-        env_id: str,
+        id: str,
         render_mode: str | None = None,
         distribution_mode: str = "hard",
         num_stack: int = 4,
-        train_start_level: int = 0,
-        train_num_levels: int = 500,
-        eval_start_levels: Sequence[int] = (0, 1000),
-        eval_num_levels: int = 100,
     ):
         super().__init__(env=None)
 
-        self.env_id = env_id
+        self.id = id
         self._render_mode = render_mode
         self.distribution_mode = distribution_mode
-        self.num_stack = num_stack
-        self.train_start_level = train_start_level
-        self.train_num_levels = train_num_levels
-        self.eval_start_levels = tuple(eval_start_levels)
-        self.eval_num_levels = eval_num_levels
 
         self.frames = deque(maxlen=num_stack)
-        self._level = None
+        self._level_options = {}
         self._episode_active = False
 
-    def _make_env(self, level=None, seed=None):
-        """Create a game on the training range or a single requested level."""
-        kwargs = {"distribution_mode": self.distribution_mode, "rand_seed": seed}
-        if self.distribution_mode != "exploration":
-            kwargs["start_level"] = self.train_start_level if level is None else level
-            kwargs["num_levels"] = self.train_num_levels if level is None else 1
-
-        return gym.make(self.env_id, render_mode=self.render_mode, **kwargs)
-
-    def _get_env(self):
-        """Return the current game, creating the default game on first use."""
+    def _get_env(self, seed=None):
+        """Create the game for the requested level range on first use."""
         if self.env is None:
-            self.env = self._make_env()
+            self.env = gym.make(
+                self.id,
+                render_mode=self.render_mode,
+                distribution_mode=self.distribution_mode,
+                rand_seed=seed,
+                **self._level_options,
+            )
         return self.env
 
     @cached_property
@@ -84,17 +67,17 @@ class EnvAdapter(BaseEnv):
         return self._render_mode
 
     def reset(self, seed=None, options=None):
-        """Reset the frame stack, optionally selecting a single Procgen level."""
-        level = None
+        """Reset the frame stack and select a level or range of levels."""
+        level_options = {}
         if options and self.distribution_mode != "exploration":
-            level = options.get("start_level")
+            level_options = options.copy()
 
-        if seed is not None or level != self._level or self._episode_active:
+        levels_changed = level_options != self._level_options
+        if seed is not None or levels_changed or self._episode_active:
             self.close()
-            self.env = self._make_env(level=level, seed=seed)
-            self._level = level
+            self._level_options = level_options
 
-        frame = self._get_env().reset()
+        frame = self._get_env(seed=seed).reset()
         self.frames.clear()
         self.frames.extend([frame] * self.frames.maxlen)
         self._episode_active = True
@@ -117,7 +100,7 @@ class EnvAdapter(BaseEnv):
         if self.env is not None:
             self.env.close()
             self.env = None
-        self._level = None
+        self._level_options = {}
         self._episode_active = False
 
 
@@ -125,21 +108,18 @@ class EnvProvider(BaseEnvProvider):
     """Build and describe Procgen environments."""
 
     @staticmethod
-    def build(env_config, role=None):
-        """Build a Procgen environment for the requested runtime role."""
-        config = dict(env_config)
-        env_id = config.pop("id")
-        render_mode = config.pop("render_mode", None)
-
+    def build(backend_kwargs, role=None):
+        """Build a Procgen environment for the requested role."""
         if role in {"collection", "specification"}:
-            render_mode = None
+            backend_kwargs = backend_kwargs.copy()
+            backend_kwargs["render_mode"] = None
 
-        return EnvAdapter(env_id, render_mode=render_mode, **config)
+        return EnvAdapter(**backend_kwargs)
 
     @classmethod
-    def get_spec(cls, env_config):
+    def get_spec(cls, backend_kwargs):
         """Describe the stacked observations and discrete actions of a game."""
-        env = cls.build(env_config=env_config, role="specification")
+        env = cls.build(backend_kwargs=backend_kwargs, role="specification")
 
         obs_space = env.observation_space
         state_dim = obs_space.shape

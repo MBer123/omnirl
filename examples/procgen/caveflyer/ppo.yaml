@@ -1,7 +1,6 @@
 agent:
   module: omnirl.algorithms.on_policy.ppo
 
-modules:
   learner:
     gamma: 0.999
     lambda_: 0.95
@@ -23,8 +22,15 @@ modules:
     use_cuda_graph: false
 
   network:
-    layer_type: IMPALA_CNN
-    stage_channels: [16, 32, 32]
-    blocks_per_stage: [2, 2, 2]
-    impala_hidden_dims: [256]
-    normalize_images: true
+    actor:
+      layer_type: IMPALA_CNN
+      stage_channels: [16, 32, 32]
+      blocks_per_stage: [2, 2, 2]
+      impala_hidden_dims: [256]
+      normalize_images: true
+    critic:
+      layer_type: IMPALA_CNN
+      stage_channels: [16, 32, 32]
+      blocks_per_stage: [2, 2, 2]
+      impala_hidden_dims: [256]
+      normalize_images: true

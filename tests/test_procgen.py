@@ -13,12 +13,12 @@ class ProcgenLevel:
     A short legacy Gym episode whose return identifies the level.
 
     Args:
-        env_id: Registered environment ID.
+        id: Registered environment ID.
         start_level: Level used to generate observations and the episode return.
         **kwargs: Additional options passed to gym.make.
     """
 
-    def __init__(self, env_id, start_level, **kwargs):
+    def __init__(self, id, start_level=0, **kwargs):
         self.level = start_level
         self.observation_space = gym.spaces.Box(0, 255, (2, 3, 3), np.uint8)
         self.action_space = gym.spaces.Discrete(15)
@@ -45,12 +45,9 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         self.config = {
             "id": "procgen:procgen-coinrun-v0",
             "distribution_mode": "easy",
-            "train_start_level": 3,
-            "train_num_levels": 3,
-            "eval_start_levels": [11, 20],
-            "eval_num_levels": 3,
             "num_stack": 2,
         }
+        self.evaluation_kwargs = {"start_levels": [11, 20], "num_levels": 3}
         factory = patch.object(gym, "make", side_effect=ProcgenLevel)
         self.make = factory.start()
         self.addCleanup(factory.stop)
@@ -63,9 +60,15 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         self.assertEqual(spec["state_spec"], {**env_spec, "state_dtype": np.uint8})
         action_spec = {**env_spec, "action_low": None, "action_high": None}
         self.assertEqual(spec["action_spec"], action_spec)
+        self.assertIsNone(self.make.call_args.kwargs["render_mode"])
+        self.assertNotIn("start_level", self.make.call_args.kwargs)
+        self.assertNotIn("num_levels", self.make.call_args.kwargs)
+        self.make.reset_mock()
 
         builder = partial(EnvProvider.build, self.config, role="collection")
-        collection = CollectionLoop(builder, seed=7, num_envs=2)
+        collection_kwargs = {"start_level": 3, "num_levels": 3}
+        collection = CollectionLoop(builder, seed=7, num_envs=2, **collection_kwargs)
+        self.addCleanup(collection.vector_env.close)
         policy = Mock()
         actions = np.array([0, 1])
         policy.sample_action.return_value = {
@@ -74,6 +77,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
             "extra_data": {"log_probs": np.array([-0.5, -0.2])},
         }
         rollout = collection.run(policy, num_steps=3)
+        self.assertEqual(self.make.call_count, 2)
         seeds = set()
         for call in self.make.call_args_list:
             self.assertEqual(call.args[0], self.config["id"])
@@ -105,6 +109,15 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         for index, env in enumerate(collection.vector_env.envs):
             self.assertEqual(env.env.actions, [5 + index] * 3)
 
+    def test_collection_default_and_unlimited_ranges(self):
+        builder = partial(EnvProvider.build, self.config, role="collection")
+        for kwargs, count in (({}, 500), ({"num_levels": 0}, 0)):
+            with self.subTest(num_levels=count):
+                collection = CollectionLoop(builder, **kwargs)
+                self.addCleanup(collection.vector_env.close)
+                self.assertEqual(self.make.call_args.kwargs["start_level"], 0)
+                self.assertEqual(self.make.call_args.kwargs["num_levels"], count)
+
     def test_procgen_done_marks_termination(self):
         env = EnvProvider.build(self.config)
         self.addCleanup(env.close)
@@ -125,12 +138,12 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         self.config["distribution_mode"] = "exploration"
         fixed_level = 42
 
-        def make_coinrun(env_id, **kwargs):
-            self.assertEqual(env_id, self.config["id"])
+        def make_coinrun(id, **kwargs):
+            self.assertEqual(id, self.config["id"])
             self.assertEqual(kwargs["distribution_mode"], "exploration")
             self.assertNotIn("start_level", kwargs)
             self.assertNotIn("num_levels", kwargs)
-            return ProcgenLevel(env_id, fixed_level)
+            return ProcgenLevel(id, fixed_level)
 
         self.make.side_effect = make_coinrun
         spec = EnvProvider.get_spec(self.config)
@@ -156,10 +169,9 @@ class ProcgenEnvironmentTest(unittest.TestCase):
 
     def test_evaluators_keep_their_levels_and_combine_split_returns(self):
         builder = partial(EnvProvider.build, self.config, role="evaluation")
-        first = EvaluationLoop(builder, num_envs=2)
-        second = EvaluationLoop(builder, num_envs=2)
-        first._shard = (0, 2)
-        second._shard = (1, 2)
+        kwargs = {**self.evaluation_kwargs, "num_envs": 2, "num_evaluators": 2}
+        first = EvaluationLoop(builder, seed=2000, **kwargs)
+        second = EvaluationLoop(builder, seed=2002, **kwargs)
         policy = Mock()
 
         def choose_action(observations):
@@ -195,23 +207,27 @@ class ProcgenEnvironmentTest(unittest.TestCase):
 
     def test_evaluator_without_assigned_levels_skips_policy(self):
         empty_info = {"num_episodes": 0, "returns": {"train": [], "test": []}}
-        for mode, shard in (("easy", (6, 7)), ("exploration", (1, 2))):
+        for mode, rank, count in (("easy", 6, 7), ("exploration", 1, 2)):
             with self.subTest(mode=mode):
                 config = {**self.config, "distribution_mode": mode}
                 builder = partial(EnvProvider.build, config, role="evaluation")
-                evaluation = EvaluationLoop(builder, num_envs=2)
-                evaluation._shard = shard
+                evaluation = EvaluationLoop(
+                    builder,
+                    seed=rank * 2,
+                    num_envs=2,
+                    num_evaluators=count,
+                    **self.evaluation_kwargs,
+                )
                 policy = Mock()
                 info = evaluation.run(policy, num_episodes_per_env=2)
                 self.assertEqual(info, empty_info)
                 policy.choose_action.assert_not_called()
 
     def test_evaluation_repeats_the_full_level_range_on_each_run(self):
-        self.config["eval_start_levels"] = [11, 20, 30]
         builder = partial(EnvProvider.build, self.config, role="evaluation")
         policy = Mock()
         policy.choose_action.return_value = {"env_action": np.array([0])}
-        evaluation = EvaluationLoop(builder)
+        evaluation = EvaluationLoop(builder, start_levels=[11, 20, 30], num_levels=3)
         for _ in range(2):
             info = evaluation.run(policy, num_episodes_per_env=2)
             self.assertEqual(info["num_episodes"], 18)
@@ -229,26 +245,22 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         policy.choose_action.assert_not_called()
 
     def test_evaluation_skips_empty_level_ranges(self):
+        builder = partial(EnvProvider.build, self.config, role="evaluation")
         expected = {"num_episodes": 0, "returns": {"train": [], "test": []}}
-        for key, value in (("eval_start_levels", []), ("eval_num_levels", 0)):
+        for key, value in (("start_levels", []), ("num_levels", 0)):
             with self.subTest(key=key):
-                config = {**self.config, key: value}
-                builder = partial(EnvProvider.build, config, role="evaluation")
-                evaluation = EvaluationLoop(builder)
+                evaluation = EvaluationLoop(builder, **{key: value})
                 policy = Mock()
                 info = evaluation.run(policy, num_episodes_per_env=1)
                 self.assertEqual(info, expected)
                 policy.choose_action.assert_not_called()
 
     def test_human_evaluation_uses_eval_ranges_without_training_options(self):
-        config = {
-            "id": self.config["id"],
-            "render_mode": "human",
-            "eval_start_levels": [11, 20],
-            "eval_num_levels": 1,
-        }
+        config = {"id": self.config["id"], "render_mode": "human"}
         builder = partial(EnvProvider.build, config, role="evaluation")
-        evaluation = EvaluationLoop(builder, seed=7, num_envs=2)
+        evaluation = EvaluationLoop(
+            builder, seed=7, num_envs=2, start_levels=[11, 20], num_levels=1
+        )
         policy = Mock()
         policy.choose_action.return_value = {"env_action": np.array([0, 1])}
         for episodes in (2, 1):

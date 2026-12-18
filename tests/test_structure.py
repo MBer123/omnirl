@@ -115,10 +115,11 @@ class StructureTest(unittest.TestCase):
         self.assertTrue(paths)
         for path in paths:
             with self.subTest(config=str(path)):
-                agent = yaml.safe_load(path.read_text(encoding="utf-8"))
-                network = agent["modules"]["network"]
-                self.assertEqual(network["layer_type"], "IMPALA_CNN")
-                self.assertIs(network["normalize_images"], True)
+                config = yaml.safe_load(path.read_text(encoding="utf-8"))
+                for component in ("actor", "critic"):
+                    network = config["agent"]["network"][component]
+                    self.assertEqual(network["layer_type"], "IMPALA_CNN")
+                    self.assertIs(network["normalize_images"], True)
 
     def test_config_module_paths(self):
         paths = list(CONFIG_ROOT.rglob("*.yaml"))

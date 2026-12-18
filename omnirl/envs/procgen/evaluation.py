@@ -1,15 +1,7 @@
-from collections.abc import Callable
-from functools import cached_property
-from itertools import islice
-from time import sleep
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
-import ray
-from ray._private.state import state
-from ray._raylet import GlobalStateAccessor
-from ray.core.generated.gcs_pb2 import ActorTableData
-from ray.util import get_current_placement_group
 
 from omnirl.envs.base import BaseEvaluationLoop
 
@@ -20,8 +12,11 @@ class EvaluationLoop(BaseEvaluationLoop):
 
     Args:
         env_builder: Callable that builds a new environment instance.
-        seed: Base seed for environment resets. Each environment adds its index.
+        seed: Base seed for environment resets. Required for multiple evaluators.
         num_envs: Number of environments sharing each policy inference batch.
+        start_levels: First level of the training range and each test range.
+        num_levels: Number of levels to evaluate in each range.
+        num_evaluators: Number of evaluators sharing the levels, as set in runtime.
     """
 
     default_metrics = {
@@ -35,125 +30,81 @@ class EvaluationLoop(BaseEvaluationLoop):
         env_builder: Callable[[], Any],
         seed: int | None = None,
         num_envs: int = 1,
+        start_levels: Sequence[int] = (0, 1000),
+        num_levels: int = 100,
+        num_evaluators: int = 1,
     ):
         self.envs = [env_builder() for _ in range(num_envs)]
         self.seeds = [None if seed is None else seed + i for i in range(num_envs)]
+        self.batches = []
+
+        if self.envs[0].distribution_mode == "exploration":
+            levels = [("train", None)]
+        else:
+            levels = []
+            for i, start in enumerate(start_levels):
+                split = "train" if i == 0 else "test"
+                for level in range(start, start + num_levels):
+                    levels.append((split, level))
+
+        if num_evaluators > 1:
+            worker_index = seed // num_envs
+            rank = worker_index % num_evaluators
+            levels = levels[rank::num_evaluators]
+
+        for i in range(0, len(levels), num_envs):
+            self.batches.append(levels[i : i + num_envs])
 
     def run(self, policy, num_episodes_per_env):
         """Play each assigned level the requested number of times."""
         returns = {"train": [], "test": []}
-        for levels in self._assigned_batches():
-            for episode_index in range(num_episodes_per_env):
-                observations = self._reset_levels(levels, episode_index)
-                scores = self._play_episode(policy, observations)
-                for (split, _), score in zip(levels, scores):
-                    returns[split].append(score)
+        for levels in self.batches:
+            num_envs = len(levels)
+            for episode in range(num_episodes_per_env):
+                active = list(range(num_envs))
+                observations = [None] * num_envs
+                current_returns = [0.0] * num_envs
+                for i, (_, level) in enumerate(levels):
+                    seed = self.seeds[i] if episode == 0 else None
+                    options = {"start_level": level, "num_levels": 1}
+                    observation, _ = self.envs[i].reset(seed=seed, options=options)
+                    observations[i] = observation
+                    if level is None:
+                        self.seeds[i] = None
+
+                while active:
+                    batch = np.stack([observations[i] for i in active])
+                    decision = policy.choose_action(batch)
+
+                    next_active = []
+                    for i, action in zip(active, decision["env_action"]):
+                        env = self.envs[i]
+                        observation, reward, terminated, truncated, _ = env.step(action)
+                        current_returns[i] += float(reward)
+                        if terminated or truncated:
+                            continue
+                        observations[i] = observation
+                        next_active.append(i)
+                    active = next_active
+
+                for i, (split, _) in enumerate(levels):
+                    returns[split].append(current_returns[i])
 
         num_episodes = len(returns["train"]) + len(returns["test"])
         return {"num_episodes": num_episodes, "returns": returns}
 
-    def _assigned_batches(self):
-        """Batch this evaluator's fixed share of the levels for policy inference."""
-        if not self.envs:
-            return
-        env = self.envs[0]
-        batch_size = len(self.envs)
-        levels = self._assigned_levels(env)
-        while batch := list(islice(levels, batch_size)):
-            yield batch
-
-    def _assigned_levels(self, env):
-        """Visit every assigned training and test level in the same order each round."""
-        first, stride = self._shard
-        if env.distribution_mode == "exploration":
-            if first == 0:
-                yield "train", None
-            return
-
-        levels_per_range = env.eval_num_levels
-        total_levels = len(env.eval_start_levels) * levels_per_range
-        for index in range(first, total_levels, stride):
-            group, offset = divmod(index, levels_per_range)
-            split = "train" if group == 0 else "test"
-            yield split, env.eval_start_levels[group] + offset
-
-    @cached_property
-    def _shard(self):
-        """Find this evaluator's position among its Runner's evaluators once."""
-        group = get_current_placement_group() if ray.is_initialized() else None
-        if group is None:
-            return 0, 1
-        context = ray.get_runtime_context()
-        actor_id = context.get_actor_id()
-        if actor_id is None:
-            return 0, 1
-
-        group_id = group.id.binary()
-        group_cpus = sum(bundle.get("CPU", 0) for bundle in group.bundle_specs)
-        cpu_key = f"CPU_group_{group.id.hex()}"
-        job_id = ray.JobID.from_hex(context.get_job_id())
-        accessor = GlobalStateAccessor(state.gcs_options)
-        accessor.connect()
-
-        while True:
-            rows = accessor.get_actor_table(job_id, None)
-            actors = map(ActorTableData.FromString, rows)
-            members = {
-                actor.actor_id.hex(): actor
-                for actor in actors
-                if actor.placement_group_id == group_id and actor.state != actor.DEAD
-            }
-            resources = (actor.required_resources for actor in members.values())
-            registered_cpus = sum(request.get(cpu_key, 0) for request in resources)
-            if actor_id in members and registered_cpus == group_cpus:
-                break
-            sleep(0.1)
-
-        name = members[actor_id].class_name
-        peers = sorted(key for key, peer in members.items() if peer.class_name == name)
-        return peers.index(actor_id), len(peers)
-
-    def _reset_levels(self, levels, episode_index):
-        """Reset one environment per level and collect the starting observations."""
-        observations = []
-        for index, (_, level) in enumerate(levels):
-            seed = self.seeds[index] if episode_index == 0 else None
-            options = {"start_level": level}
-            observation, _ = self.envs[index].reset(seed=seed, options=options)
-            observations.append(observation)
-            if level is None:
-                self.seeds[index] = None
-        return observations
-
-    def _play_episode(self, policy, observations):
-        """Play one episode per active environment and return scores in slot order."""
-        scores = [0.0] * len(observations)
-        active_envs = list(range(len(observations)))
-
-        while active_envs:
-            batch = np.stack([observations[index] for index in active_envs])
-            actions = policy.choose_action(batch)["env_action"]
-            still_playing = []
-            for index, action in zip(active_envs, actions):
-                env = self.envs[index]
-                observation, reward, terminated, truncated, _ = env.step(action)
-                scores[index] += float(reward)
-                if not (terminated or truncated):
-                    observations[index] = observation
-                    still_playing.append(index)
-            active_envs = still_playing
-        return scores
-
     @staticmethod
     def aggregate(eval_infos):
         """Combine all workers' episode returns before computing split statistics."""
-        result = {"num_episodes": sum(info["num_episodes"] for info in eval_infos)}
+        num_episodes = sum(info["num_episodes"] for info in eval_infos)
+        result = {"num_episodes": num_episodes}
         for split in ("train", "test"):
-            scores = []
+            episode_returns = []
             for info in eval_infos:
-                scores.extend(info["returns"][split])
-            if scores:
-                returns = np.asarray(scores, dtype=np.float64)
+                episode_returns.extend(info["returns"][split])
+
+            if episode_returns:
+                returns = np.asarray(episode_returns, dtype=np.float64)
                 result[f"{split}_return_mean"] = float(returns.mean())
                 result[f"{split}_return_std"] = float(returns.std())
                 result[f"{split}_return_max"] = float(returns.max())
