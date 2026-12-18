@@ -71,7 +71,7 @@ class IntegrationTest(unittest.TestCase):
                 {"backend": {"id": "CartPole-v1"}},
                 ckpt_dir=ckpt_dir,
                 max_updates=1,
-                num_evaluators=0,
+                num_samplers=1,
             )
             with (
                 patch.object(runner, "eval") as evaluate,

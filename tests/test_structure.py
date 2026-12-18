@@ -298,8 +298,10 @@ class StructureTest(unittest.TestCase):
             Runner.from_config(*runner_args)
         captured_kwargs = init.call_args.kwargs
 
+        runner_params = inspect.signature(Runner).parameters
         self.assertEqual(captured_kwargs["eval_model"], "agent_391.pth")
         self.assertNotIn("num_samplers", captured_kwargs)
+        self.assertEqual(runner_params["num_samplers"].default, 0)
         self.assertEqual(captured_kwargs["num_evaluators"], 1)
         self.assertEqual(captured_kwargs["num_envs_per_evaluator"], 1)
         self.assertEqual(captured_kwargs["num_episodes_per_env"], 10)
@@ -509,6 +511,8 @@ class StructureTest(unittest.TestCase):
                     runner_kwargs = {
                         "learner_device": "cpu",
                         "num_learners": 2,
+                        "num_samplers": 1,
+                        "num_evaluators": 1,
                         **kwargs,
                     }
                     resource_name = "GPUs" if kwargs else "CPUs"
