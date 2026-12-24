@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 
@@ -9,53 +11,64 @@ class StochasticActorNetwork(Network):
     A simple actor network.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         layer_type: Type of feature network to use.
-        is_continuous: Whether the action space is continuous.
+        network_kwargs: Keyword arguments used to build the feature network.
         log_std_min: Minimum value for log standard deviation.
         log_std_max: Maximum value for log standard deviation.
-        network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         layer_type: str,
-        is_continuous: bool = False,
+        network_kwargs: dict,
         log_std_min: float = -20.0,
         log_std_max: float = 2.0,
-        network_kwargs: dict | None = None,
     ):
-        super().__init__(state_dim, layer_type, network_kwargs)
+        super().__init__(obs_spec, layer_type, network_kwargs)
 
         # Initialize network configuration
-        self.is_continuous = is_continuous
+        self.action_spec = action_spec
         self.log_std_min = log_std_min
         self.log_std_max = log_std_max
 
         # Initialize the actor head based on the action type
         head_dim = self.layers.output_dim
-        if self.is_continuous:
-            self.action_mean = nn.Linear(head_dim, action_dim)
-            self.action_log_std = nn.Linear(head_dim, action_dim)
-        else:
-            self.action_logits = nn.Linear(head_dim, action_dim)
+        self.heads = nn.ModuleDict()
+        for name, spec in action_spec.items():
+            head = nn.ModuleDict()
+            if spec["type"] == "discrete":
+                head["logits"] = nn.Linear(head_dim, spec["n"])
+            else:
+                action_dim = math.prod(spec["shape"])
+                head["mean"] = nn.Linear(head_dim, action_dim)
+                head["log_std"] = nn.Linear(head_dim, action_dim)
+            self.heads[name] = head
 
     def _forward_head(self, features):
-        """Return mean and log_std for continuous action, logits for discrete action."""
-        if self.is_continuous:
-            action_mean = self.action_mean(features)
-            action_log_std = self.action_log_std(features)
-            action_log_std = torch.clamp(
-                action_log_std,
-                min=self.log_std_min,
-                max=self.log_std_max,
-            )
-            return action_mean, action_log_std
-
-        return self.action_logits(features)
+        """Return logits or Gaussian parameters keyed by action name."""
+        output = {}
+        for name, head in self.heads.items():
+            spec = self.action_spec[name]
+            if spec["type"] == "discrete":
+                output[name] = {"logits": head["logits"](features)}
+            else:
+                action_mean = head["mean"](features)
+                action_log_std = head["log_std"](features)
+                if len(spec["shape"]) != 1:
+                    shape = features.shape[:-1] + spec["shape"]
+                    action_mean = action_mean.reshape(shape)
+                    action_log_std = action_log_std.reshape(shape)
+                action_log_std = torch.clamp(
+                    action_log_std,
+                    min=self.log_std_min,
+                    max=self.log_std_max,
+                )
+                output[name] = {"mean": action_mean, "log_std": action_log_std}
+        return output
 
 
 class DeterministicActorNetwork(Network):
@@ -63,25 +76,37 @@ class DeterministicActorNetwork(Network):
     A simple actor network.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for continuous action fields.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         layer_type: str,
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
     ):
-        super().__init__(state_dim, layer_type, network_kwargs)
+        super().__init__(obs_spec, layer_type, network_kwargs)
 
-        # Initialize the actor head
+        self.action_spec = action_spec
+
+        # Initialize action heads
         head_dim = self.layers.output_dim
-        self.output = nn.Linear(head_dim, action_dim)
+        self.heads = nn.ModuleDict()
+        for name, spec in action_spec.items():
+            action_dim = math.prod(spec["shape"])
+            self.heads[name] = nn.Linear(head_dim, action_dim)
 
     def _forward_head(self, features):
-        """Return deterministic action."""
-        return torch.tanh(self.output(features))
+        """Return normalized deterministic actions keyed by action name."""
+        output = {}
+        for name, head in self.heads.items():
+            shape = self.action_spec[name]["shape"]
+            action = torch.tanh(head(features))
+            if len(shape) != 1:
+                action = action.reshape(features.shape[:-1] + shape)
+            output[name] = action
+        return output

@@ -10,6 +10,8 @@ class MLP(nn.Sequential):
         mlp_hidden_dims: Hidden sizes of MLP layers.
     """
 
+    recurrent = False
+
     def __init__(
         self,
         input_dim: int,

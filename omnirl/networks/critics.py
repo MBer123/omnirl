@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 
@@ -9,18 +11,18 @@ class ValueCriticNetwork(Network):
     A simple critic network.
 
     Args:
-        state_dim: Dimension of the environment state space.
+        obs_spec: Shape and data type of each observation field.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
+        obs_spec: dict,
         layer_type: str,
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
     ):
-        super().__init__(state_dim, layer_type, network_kwargs)
+        super().__init__(obs_spec, layer_type, network_kwargs)
 
         # Initialize the value head
         self.output = nn.Linear(self.layers.output_dim, 1)
@@ -30,140 +32,120 @@ class ValueCriticNetwork(Network):
         return self.output(features)
 
 
-# ==================== Continuous Q Networks ====================
-
-
 class QCriticNetwork(Network):
     """
-    A simple critic network.
+    Predict Q-values for all discrete combinations given the continuous actions.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         layer_type: str,
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
     ):
-        super().__init__(state_dim, layer_type, network_kwargs)
+        self.continuous_fields = {}
+        self.continuous_dim = 0
+        self.discrete_dim = 1
+        for name, spec in action_spec.items():
+            if spec["type"] == "continuous":
+                self.continuous_fields[name] = len(spec["shape"])
+                self.continuous_dim += math.prod(spec["shape"])
+            else:
+                self.discrete_dim *= spec["n"]
+
+        super().__init__(obs_spec, layer_type, network_kwargs)
+        self.action_spec = action_spec
 
         # Initialize the Q-network head
         self.head_dim = self.layers.output_dim
-        self.output = nn.Sequential(
-            nn.Linear(self.head_dim + action_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, 1),
-        )
+        self.output = self._build_output()
+
+    def _build_layers(self, input_dim, layer_type, network_kwargs):
+        """Include continuous actions in the critic's input width."""
+        if self.continuous_dim:
+            input_dim += self.continuous_dim
+        return super()._build_layers(input_dim, layer_type, network_kwargs)
+
+    def _build_output(self):
+        """Initialize the Q-network head."""
+        return nn.Linear(self.head_dim, self.discrete_dim)
 
     def _forward_head(self, features):
-        """Apply the Q head to the combined state and action features."""
+        """Return Q-values along the joint discrete action axis."""
         return self.output(features)
 
-    def forward(self, state, action, hidden_states=None):
-        """Return Q(s, a) for continuous actions and any updated recurrent state."""
-        features, next_hidden_states = self._encode(state, hidden_states)
-        joint_features = torch.cat([features, action], dim=-1)
-        prediction = self._forward_head(joint_features)
-        if next_hidden_states is not None:
-            return prediction, next_hidden_states
-        return prediction
+    def forward(self, state, hidden_states=None, *, action=None):
+        """Condition on continuous fields in action specification order."""
+        state, hidden_states = self._encode(state, hidden_states)
+        if not self.continuous_dim:
+            return self._predict(state, hidden_states)
+
+        inputs = [state]
+        for name, ndim in self.continuous_fields.items():
+            value = action[name]
+            value = value.flatten(-ndim) if ndim else value.unsqueeze(-1)
+            if self.recurrent and state.ndim == 2 and value.ndim == 3:
+                value = value[:, -1]
+            inputs.append(value)
+
+        joint_features = torch.cat(inputs, dim=-1)
+        return self._predict(joint_features, hidden_states)
 
 
 class QuantileCriticNetwork(QCriticNetwork):
     """
-    A simple quantile critic network.
+    Predict return quantiles for each joint action.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         layer_type: Type of feature network to use.
+        network_kwargs: Keyword arguments used to build the feature network.
         num_quantiles: Number of quantiles.
-        network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         layer_type: str,
+        network_kwargs: dict,
         num_quantiles: int = 25,
-        network_kwargs: dict | None = None,
     ):
-        super().__init__(state_dim, action_dim, layer_type, network_kwargs)
+        self.num_quantiles = num_quantiles
+        super().__init__(obs_spec, action_spec, layer_type, network_kwargs)
 
-        # Initialize the quantile head
-        self.output = nn.Sequential(
-            nn.Linear(self.head_dim + action_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, num_quantiles),
-        )
-
-
-# ==================== Discret Q Networks ====================
-
-
-class DeepQNetwork(Network):
-    """
-    A simple Q-network.
-
-    Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
-    """
-
-    def __init__(
-        self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
-        layer_type: str,
-        network_kwargs: dict | None = None,
-    ):
-        super().__init__(state_dim, layer_type, network_kwargs)
-
-        # Initialize the Q-network head
-        self.action_dim = action_dim
-        self.head_dim = self.layers.output_dim
-        self.output = nn.Linear(self.head_dim, self.action_dim)
+    def _build_output(self):
+        """Initialize the quantile critic head."""
+        return nn.Linear(self.head_dim, self.discrete_dim * self.num_quantiles)
 
     def _forward_head(self, features):
-        """Return Q-values for all actions."""
-        return self.output(features)
+        """Keep the action axis even for purely continuous actions."""
+        x = self.output(features)
+        return x.unflatten(-1, (self.discrete_dim, self.num_quantiles))
 
 
-class DuelingQNetwork(DeepQNetwork):
+class DuelingQNetwork(QCriticNetwork):
     """
     A dueling Q-network.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
-    def __init__(
-        self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
-        layer_type: str,
-        network_kwargs: dict | None = None,
-    ):
-        super().__init__(state_dim, action_dim, layer_type, network_kwargs)
-
-        # Initialize the value and advantage heads
-        self.output = nn.ModuleDict(
+    def _build_output(self):
+        """Initialize the value and advantage heads."""
+        return nn.ModuleDict(
             {
                 "V": nn.Sequential(
                     nn.Linear(self.head_dim, self.head_dim),
@@ -173,7 +155,7 @@ class DuelingQNetwork(DeepQNetwork):
                 "A": nn.Sequential(
                     nn.Linear(self.head_dim, self.head_dim),
                     nn.ReLU(),
-                    nn.Linear(self.head_dim, self.action_dim),
+                    nn.Linear(self.head_dim, self.discrete_dim),
                 ),
             }
         )
@@ -185,65 +167,34 @@ class DuelingQNetwork(DeepQNetwork):
         return V + A - A.mean(dim=-1, keepdim=True)
 
 
-class QuantileQNetwork(DeepQNetwork):
-    """
-    A simple quantile Q-network.
-
-    Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
-        layer_type: Type of feature network to use.
-        num_quantiles: Number of quantiles.
-        network_kwargs: Keyword arguments used to build the feature network.
-    """
-
-    def __init__(
-        self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
-        layer_type: str,
-        num_quantiles: int = 25,
-        network_kwargs: dict | None = None,
-    ):
-        super().__init__(state_dim, action_dim, layer_type, network_kwargs)
-
-        # Initialize the quantile head
-        self.num_quantiles = num_quantiles
-        self.output = nn.Linear(self.head_dim, action_dim * num_quantiles)
-
-    def _forward_head(self, features):
-        """Return quantile values for all actions given the input state."""
-        x = self.output(features)
-        return x.view(-1, self.action_dim, self.num_quantiles)
-
-
-class CategoricalQNetwork(DeepQNetwork):
+class CategoricalQNetwork(QCriticNetwork):
     """
     A simple categorical Q-network.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
         layer_type: Type of feature network to use.
-        num_atoms: Number of atoms for C51.
         network_kwargs: Keyword arguments used to build the feature network.
+        num_atoms: Number of atoms for C51.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         layer_type: str,
+        network_kwargs: dict,
         num_atoms: int = 51,
-        network_kwargs: dict | None = None,
     ):
-        super().__init__(state_dim, action_dim, layer_type, network_kwargs)
-
-        # Initialize the distributional Q-network head
         self.num_atoms = num_atoms
-        self.output = nn.Linear(self.head_dim, action_dim * num_atoms)
+        super().__init__(obs_spec, action_spec, layer_type, network_kwargs)
+
+    def _build_output(self):
+        """Initialize the distributional Q-network head."""
+        return nn.Linear(self.head_dim, self.discrete_dim * self.num_atoms)
 
     def _forward_head(self, features):
         """Return Q-logits for all actions given the input state."""
         x = self.output(features)
-        return x.view(-1, self.action_dim, self.num_atoms)
+        return x.unflatten(-1, (self.discrete_dim, self.num_atoms))

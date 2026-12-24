@@ -62,6 +62,8 @@ class ResNet(nn.Module):
         normalize_images: Divide raw pixel values in [0, 255] by 255.
     """
 
+    recurrent = False
+
     def __init__(
         self,
         state_dim: tuple[int, int, int],

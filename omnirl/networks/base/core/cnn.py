@@ -9,11 +9,13 @@ class CNN(nn.Sequential):
     A simple convolutional neural network.
 
     Args:
-        state_dim: Dimension of the environment state space.
+        state_dim: HWC observation shape.
         conv_layers: CNN layer configurations.
         conv_hidden_dims: Hidden sizes of fully-connected layers after CNN trunk.
         normalize_images: Divide raw pixel values in [0, 255] by 255.
     """
+
+    recurrent = False
 
     def __init__(
         self,

@@ -1,4 +1,3 @@
-import torch
 import torch.nn as nn
 
 
@@ -7,10 +6,12 @@ class LSTM(nn.Module):
     Encode a batch of vector observations or observation sequences.
 
     Args:
-        input_dim: Number of features in one observation.
+        input_dim: Dimension of the input features.
         lstm_hidden_dim: Number of hidden features per LSTM layer.
         lstm_num_layers: Number of stacked LSTM layers.
     """
+
+    recurrent = True
 
     def __init__(
         self,
@@ -26,11 +27,6 @@ class LSTM(nn.Module):
             batch_first=True,
         )
         self.output_dim = lstm_hidden_dim
-
-    def reset_hidden_states(self, hidden_states):
-        """Return zero tensors matching the supplied hidden and cell states."""
-        hidden, cell = hidden_states
-        return torch.zeros_like(hidden), torch.zeros_like(cell)
 
     def forward(self, state, hidden_states=None):
         """Return the last step's features and updated (hidden, cell) states."""

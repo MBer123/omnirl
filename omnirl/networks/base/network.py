@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
 
+import torch
 import torch.nn as nn
 
 from omnirl.utils import tree_map
 
-from .core import CNN, LSTM, MLP, ImpalaCNN, ResNet
+from .encoder import Encoder
 
 
 class Network(nn.Module, ABC):
@@ -12,67 +13,82 @@ class Network(nn.Module, ABC):
     An observation encoder followed by an actor or critic head.
 
     Args:
-        state_dim: Dimension of the environment state space.
+        obs_spec: Shape and data type of each observation field.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
+        obs_spec: dict,
         layer_type: str,
-        network_kwargs: dict | None = None,
+        network_kwargs: dict,
     ):
         super().__init__()
-        network_kwargs = network_kwargs or {}
+        network_kwargs = network_kwargs.copy()
+        encoders = network_kwargs.pop("encoders", None)
         layer_type = layer_type.upper()
-        self.recurrent = False
 
-        if layer_type == "MLP":
-            self.layers = MLP(state_dim, **network_kwargs)
-        elif layer_type == "CNN":
-            self.layers = CNN(state_dim, **network_kwargs)
-        elif layer_type in {"IMPALA_CNN", "IMPALA-CNN", "IMPALACNN"}:
-            self.layers = ImpalaCNN(state_dim, **network_kwargs)
-        elif layer_type == "RESNET":
-            self.layers = ResNet(state_dim, **network_kwargs)
-        elif layer_type == "LSTM":
-            if isinstance(state_dim, tuple):
-                _, state_dim = state_dim
-            self.layers = LSTM(state_dim, **network_kwargs)
-            self.recurrent = True
+        self.encoder = None
+        self.input_name = None
+
+        if encoders:
+            self.encoder = Encoder(obs_spec, encoders)
+            input_dim = self.encoder.output_dim
         else:
-            raise ValueError(f"Unsupported layer type: {layer_type}")
+            (self.input_name,) = obs_spec
+            shape = obs_spec[self.input_name]["shape"]
+            layer = Encoder.layer_types[layer_type]
+            input_dim = shape[-1] if layer_type == "MLP" or layer.recurrent else shape
 
-    def reset_hidden_states(self, hidden_states, rows=None):
+        self.layers = self._build_layers(input_dim, layer_type, network_kwargs)
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        self.recurrent = self.layers.recurrent or encoder_recurrent
+
+    def _build_layers(self, input_dim, layer_type, network_kwargs):
+        """Build the feature network for the encoded observations."""
+        return Encoder.layer_types[layer_type](input_dim, **network_kwargs)
+
+    @staticmethod
+    def reset_hidden_states(hidden_states, rows=None):
         """Reset all hidden states or selected rows along the batch axis (dim 1)."""
         if rows is None:
-            return self.layers.reset_hidden_states(hidden_states)
+            return tree_map(torch.zeros_like, hidden_states)
 
-        selected = tree_map(lambda state: state[:, rows], hidden_states)
-        initial = self.layers.reset_hidden_states(selected)
-
-        def replace_rows(state, value):
+        def replace_rows(state):
             updated = state.clone()
-            updated[:, rows] = value
+            updated[:, rows] = 0
             return updated
 
-        return tree_map(replace_rows, hidden_states, initial)
+        return tree_map(replace_rows, hidden_states)
 
     def _encode(self, state, hidden_states=None):
-        if self.recurrent:
-            return self.layers(state, hidden_states)
-        return self.layers(state), None
+        """Encode observations or extract the single input field."""
+        if self.encoder is not None:
+            if self.encoder.recurrent:
+                return self.encoder(state, hidden_states)
+            state = self.encoder(state)
+        elif self.input_name is not None:
+            state = state[self.input_name]
+        return state, hidden_states
 
     @abstractmethod
     def _forward_head(self, features):
         """Compute the network prediction from the features passed to the head."""
         raise NotImplementedError
 
-    def forward(self, state, hidden_states=None):
-        """Return the prediction, paired with the next (h, c) for LSTM encoders."""
-        features, next_hidden_states = self._encode(state, hidden_states)
+    def _predict(self, state, hidden_states):
+        """Apply the feature layers and output head to the prepared input."""
+        layers = self.layers
+        if layers.recurrent:
+            features, hidden_states = layers(state, hidden_states)
+        else:
+            features = layers(state)
+
         output = self._forward_head(features)
-        if next_hidden_states is None:
-            return output
-        return output, next_hidden_states
+        return (output, hidden_states) if self.recurrent else output
+
+    def forward(self, state, hidden_states=None):
+        """Return the prediction and the next hidden states for recurrent networks."""
+        state, hidden_states = self._encode(state, hidden_states)
+        return self._predict(state, hidden_states)
