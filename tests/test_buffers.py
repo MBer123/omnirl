@@ -13,13 +13,17 @@ from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.base.collection import GymnasiumCollectionLoop
 
+OBS_SPEC = {"state": {"shape": (1,), "dtype": np.float32}}
+DISCRETE_SPEC = {"action": {"type": "discrete", "shape": (), "dtype": np.int64, "n": 2}}
+CONTINUOUS_SPEC = {"action": {"type": "continuous", "shape": (2,), "dtype": np.float32}}
+
 
 def make_rollout(start, count):
     values = np.arange(start, start + count, dtype=np.float32).reshape(1, count)
     return {
-        "states": values[..., None],
-        "next_states": values[..., None] + 1,
-        "action": np.stack((values, -values), axis=-1),
+        "states": {"state": values[..., None]},
+        "next_states": {"state": values[..., None] + 1},
+        "action": {"action": np.stack((values, -values), axis=-1)},
         "rewards": values,
         "terminals": values % 2 == 0,
         "extra_data": {"hidden_state": values[..., None] * 2},
@@ -38,16 +42,20 @@ class RolloutBufferTest(unittest.TestCase):
             states = rewards[..., None]
             dones = np.array([[False]])
             rollout = {
-                "states": states,
-                "next_states": states,
-                "action": np.array([[0]]),
+                "states": {"state": states},
+                "next_states": {"state": states},
+                "action": {"action": np.array([[0]])},
                 "rewards": rewards,
                 "dones": dones,
                 "terminals": dones,
                 "version": 0,
                 "extra_data": {"log_probs": -rewards},
             }
-            memory = RolloutBuffer(1, np.float32, 2, batch_size=1)
+            obs_spec = {"state": {"shape": (1,), "dtype": np.float32}}
+            action_spec = {
+                "action": {"type": "discrete", "shape": (), "dtype": np.int64, "n": 2}
+            }
+            memory = RolloutBuffer(obs_spec, action_spec, batch_size=1)
             memory.add(rollout)
             batch = memory.get_batch(0, 1)
             np.testing.assert_array_equal(batch["log_probs"], -rewards)
@@ -60,20 +68,20 @@ class RolloutBufferTest(unittest.TestCase):
     def test_collection_stores_lstm_state_at_fragment_start(self):
         envs = [Mock(), Mock()]
         for i, env in enumerate(envs):
-            obs = np.array([i + 1], dtype=np.float32)
+            obs = {"state": np.array([i + 1], dtype=np.float32)}
             env.reset.return_value = (obs, {})
             env.step.side_effect = [
                 (obs, 0.0, i == 0 and step == 2, False, {}) for step in range(1, 5)
             ]
         collection = GymnasiumCollectionLoop(Mock(side_effect=envs), num_envs=2)
         network = {"actor": {"layer_type": "LSTM", "lstm_hidden_dim": 3}}
-        policy = StochasticPolicy(1, 2, network_kwargs=network)
+        policy = StochasticPolicy(OBS_SPEC, DISCRETE_SPEC, network_kwargs=network)
         memory_kwargs = {
             "batch_size": 8,
             "collection_fragment_length": 2,
             "track_version": False,
         }
-        memory = RolloutBuffer(1, np.float32, 2, **memory_kwargs)
+        memory = RolloutBuffer(OBS_SPEC, DISCRETE_SPEC, **memory_kwargs)
 
         memory.add(collection.run(policy, 2))
         states = collection.hidden_states
@@ -94,7 +102,7 @@ class RolloutBufferTest(unittest.TestCase):
         counts = np.arange(2, dtype=np.int64).reshape(2, 1, 1)
         for nested in (False, True):
             with self.subTest(nested=nested):
-                memory = RolloutBuffer(1, np.float32, 2, True, batch_size=2)
+                memory = RolloutBuffer(OBS_SPEC, CONTINUOUS_SPEC, batch_size=2)
                 for i in range(2):
                     rollout = make_rollout(i, 1)
                     rollout.update(version=0, dones=rollout["terminals"])
@@ -115,10 +123,8 @@ class RolloutBufferTest(unittest.TestCase):
         for track_version in (True, False):
             with self.subTest(track_version=track_version):
                 memory = RolloutBuffer(
-                    1,
-                    np.float32,
-                    2,
-                    is_continuous=True,
+                    OBS_SPEC,
+                    CONTINUOUS_SPEC,
                     batch_size=1,
                     track_version=track_version,
                 )
@@ -156,25 +162,32 @@ class ReplayBufferTest(unittest.TestCase):
     def check_collection_replay(self, agent, is_continuous):
         observations = np.arange(5, dtype=np.float32).reshape(5, 1)
         env = Mock()
-        env.reset.return_value = (observations[0], {})
+        env.reset.return_value = ({"state": observations[0]}, {})
         env.step.side_effect = [
-            (observations[t], float(t), False, t == 3, {}) for t in range(1, 5)
+            ({"state": observations[t]}, float(t), False, t == 3, {})
+            for t in range(1, 5)
         ]
         collection = GymnasiumCollectionLoop(lambda: env)
         network = {"actor": {"layer_type": "LSTM", "lstm_hidden_dim": 3}}
-        action_dim = 1 if is_continuous else 2
-        action_spec = dict(action_dim=action_dim, is_continuous=is_continuous)
-        bounds = {}
+        action_spec = DISCRETE_SPEC
         if is_continuous:
-            bounds = {"action_low": np.array([-2.0]), "action_high": np.array([2.0])}
-        policy = agent.Policy(1, **action_spec, network_kwargs=network, **bounds)
+            action_spec = {
+                "action": {
+                    "type": "continuous",
+                    "shape": (1,),
+                    "dtype": np.float32,
+                    "low": np.array([-2.0], dtype=np.float32),
+                    "high": np.array([2.0], dtype=np.float32),
+                }
+            }
+        policy = agent.Policy(OBS_SPEC, action_spec, network_kwargs=network)
         policy.set_weights(policy.actor.state_dict(), version=0)
         options = {"collection_fragment_length": 2, "batch_size": 2, "max_size": 2}
-        memory = ReplayBuffer(1, np.float32, **action_spec, **options)
+        memory = ReplayBuffer(OBS_SPEC, action_spec, **options)
 
         memory.add(collection.run(policy, 2))
         first = memory.get_batch(0, 1)
-        np.testing.assert_array_equal(first["states"], observations[None, :2])
+        np.testing.assert_array_equal(first["states"]["state"], observations[None, :2])
         for initial in first["initial_hidden_states"]:
             np.testing.assert_array_equal(initial, 0)
         expected = policy.choose_action(first["states"])["hidden_states"]
@@ -182,12 +195,15 @@ class ReplayBufferTest(unittest.TestCase):
         policy.set_weights(policy.actor.state_dict(), version=1)
         memory.add(collection.run(policy, 2))
         second = memory.get_batch(0, 1)
-        np.testing.assert_array_equal(second["states"], observations[[2, 0]][None])
-        np.testing.assert_array_equal(second["next_states"], observations[None, 3:5])
+        states = second["states"]["state"]
+        next_states = second["next_states"]["state"]
+        np.testing.assert_array_equal(states, observations[[2, 0]][None])
+        np.testing.assert_array_equal(next_states, observations[None, 3:5])
         np.testing.assert_array_equal(second["dones"], [[True, False]])
         np.testing.assert_array_equal(second["terminals"], [[False, False]])
-        env_actions = [call.args[0] for call in env.step.call_args_list[-2:]]
-        actions = second["actions"][0]
+        calls = env.step.call_args_list[-2:]
+        env_actions = [call.args[0]["action"] for call in calls]
+        actions = second["actions"]["action"][0]
         self.assertEqual(actions.dtype, np.float32 if is_continuous else np.int64)
         expected_env_actions = actions * 2 if is_continuous else actions
         np.testing.assert_array_equal(env_actions, expected_env_actions)
@@ -199,7 +215,7 @@ class ReplayBufferTest(unittest.TestCase):
     def test_recurrent_replay_preserves_fragments_across_ring_writes(self):
         replay_kwargs = {"batch_size": 13, "max_size": 13, "replay_ratio": 0.6}
         memory = ReplayBuffer(
-            1, np.float32, 2, collection_fragment_length=4, **replay_kwargs
+            OBS_SPEC, DISCRETE_SPEC, collection_fragment_length=4, **replay_kwargs
         )
         steps = np.arange(4, dtype=np.float32)
         next_fragment = 0
@@ -211,9 +227,9 @@ class ReplayBufferTest(unittest.TestCase):
             hidden = values[:, :2, None]
             terminals = values % 5 == 2
             rollout = {
-                "states": values[..., None],
-                "next_states": values[..., None] + 1,
-                "action": (values % 2).astype(np.int64),
+                "states": {"state": values[..., None]},
+                "next_states": {"state": values[..., None] + 1},
+                "action": {"action": (values % 2).astype(np.int64)},
                 "rewards": values,
                 "terminals": terminals,
                 "dones": terminals | (values % 7 == 1),
@@ -228,9 +244,12 @@ class ReplayBufferTest(unittest.TestCase):
             size = rows.size
             self.assertEqual(memory.available_size, size)
             self.assertEqual(memory.collected_size, next_fragment * 4)
-            np.testing.assert_array_equal(memory.state_memory[:size, 0], rows)
-            np.testing.assert_array_equal(memory.next_state_memory[:size, 0], rows + 1)
-            np.testing.assert_array_equal(memory.action_memory[:size], rows % 2)
+            states = memory.state_memory["state"][:size, 0]
+            next_states = memory.next_state_memory["state"][:size, 0]
+            actions = memory.action_memory["action"][:size]
+            np.testing.assert_array_equal(states, rows)
+            np.testing.assert_array_equal(next_states, rows + 1)
+            np.testing.assert_array_equal(actions, rows % 2)
             np.testing.assert_array_equal(memory.reward_memory[:size], rows)
             terminals = rows % 5 == 2
             dones = terminals | (rows % 7 == 1)
@@ -253,9 +272,10 @@ class ReplayBufferTest(unittest.TestCase):
             self.assertTrue(np.isin(starts, expected[:, 0]).all())
             sampled = starts[:, None] + steps
             np.testing.assert_array_equal(rewards, sampled)
-            np.testing.assert_array_equal(batch["states"], sampled[..., None])
-            np.testing.assert_array_equal(batch["next_states"], sampled[..., None] + 1)
-            np.testing.assert_array_equal(batch["actions"], sampled % 2)
+            next_states = batch["next_states"]["state"]
+            np.testing.assert_array_equal(batch["states"]["state"], sampled[..., None])
+            np.testing.assert_array_equal(next_states, sampled[..., None] + 1)
+            np.testing.assert_array_equal(batch["actions"]["action"], sampled % 2)
             np.testing.assert_array_equal(batch["scores"], sampled[..., None] + 5)
             terminals = sampled % 5 == 2
             dones = terminals | (sampled % 7 == 1)
@@ -273,10 +293,8 @@ class ReplayBufferTest(unittest.TestCase):
     def test_replay_ratio_is_optional(self):
         for buffer_class in (ReplayBuffer, PrioritizedReplayBuffer):
             memory_kwargs = {
-                "state_dim": 1,
-                "state_dtype": np.float32,
-                "action_dim": 2,
-                "is_continuous": True,
+                "obs_spec": OBS_SPEC,
+                "action_spec": CONTINUOUS_SPEC,
                 "batch_size": 5,
                 "max_size": 7,
             }
@@ -289,10 +307,8 @@ class ReplayBufferTest(unittest.TestCase):
 
     def test_replay_ratio_prefill_and_exact_update_count(self):
         memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
-            "is_continuous": True,
+            "obs_spec": OBS_SPEC,
+            "action_spec": CONTINUOUS_SPEC,
             "batch_size": 256,
             "warmup_size": 1024,
             "max_size": 2048,
@@ -320,10 +336,8 @@ class ReplayBufferTest(unittest.TestCase):
                 case = {"buffer": buffer_class.__name__, "ratio": ratio}
                 with self.subTest(**case, fragment=fragment):
                     memory_kwargs = {
-                        "state_dim": 1,
-                        "state_dtype": np.float32,
-                        "action_dim": 2,
-                        "is_continuous": True,
+                        "obs_spec": OBS_SPEC,
+                        "action_spec": CONTINUOUS_SPEC,
                         "batch_size": 32,
                         "warmup_size": 64,
                         "max_size": 64,
@@ -374,10 +388,8 @@ class ReplayBufferTest(unittest.TestCase):
                         }
                         with self.subTest(**case):
                             memory_kwargs = {
-                                "state_dim": 1,
-                                "state_dtype": np.float32,
-                                "action_dim": 2,
-                                "is_continuous": True,
+                                "obs_spec": OBS_SPEC,
+                                "action_spec": CONTINUOUS_SPEC,
                                 "batch_size": 5,
                                 "warmup_size": warmup,
                                 "max_size": 7,
@@ -424,10 +436,8 @@ class ReplayBufferTest(unittest.TestCase):
         for buffer_class in (ReplayBuffer, PrioritizedReplayBuffer):
             with self.subTest(buffer=buffer_class.__name__):
                 memory_kwargs = {
-                    "state_dim": 1,
-                    "state_dtype": np.float32,
-                    "action_dim": 2,
-                    "is_continuous": True,
+                    "obs_spec": OBS_SPEC,
+                    "action_spec": CONTINUOUS_SPEC,
                     "batch_size": 5,
                     "warmup_size": 6,
                     "max_size": 5,
@@ -454,11 +464,13 @@ class ReplayBufferTest(unittest.TestCase):
 
                 memory.add(make_rollout(7, 8))
                 expected = np.arange(10, 15, dtype=np.float32)
-                np.testing.assert_array_equal(memory.state_memory[:, 0], expected)
-                next_states = memory.next_state_memory[:, 0]
+                states = memory.state_memory["state"][:, 0]
+                next_states = memory.next_state_memory["state"][:, 0]
+                np.testing.assert_array_equal(states, expected)
                 np.testing.assert_array_equal(next_states, expected + 1)
+                actions = memory.action_memory["action"]
                 expected_actions = np.stack((expected, -expected), axis=-1)
-                np.testing.assert_array_equal(memory.action_memory, expected_actions)
+                np.testing.assert_array_equal(actions, expected_actions)
                 np.testing.assert_array_equal(memory.reward_memory, expected)
                 np.testing.assert_array_equal(memory.terminal_memory, expected % 2 == 0)
                 hidden_states = memory.extra_data_memory["hidden_state"][:, 0]
@@ -473,27 +485,43 @@ class ReplayBufferTest(unittest.TestCase):
                     np.testing.assert_allclose(memory.priority_memory, 5 + 1e-6)
 
     def test_rank_batches_keep_sample_fields_aligned(self):
+        position_spec = {"shape": (), "dtype": np.int32}
+        obs_spec = {**OBS_SPEC, "position": position_spec}
+        action_spec = {**CONTINUOUS_SPEC, "mode": DISCRETE_SPEC["action"]}
         for buffer_class in (ReplayBuffer, PrioritizedReplayBuffer):
             with self.subTest(buffer=buffer_class.__name__):
                 memory_kwargs = {
-                    "state_dim": 1,
-                    "state_dtype": np.float32,
-                    "action_dim": 2,
-                    "is_continuous": True,
+                    "obs_spec": obs_spec,
+                    "action_spec": action_spec,
                     "batch_size": 5,
                     "max_size": 5,
                 }
                 memory = buffer_class(**memory_kwargs)
-                memory.add(make_rollout(0, 5))
+                rollout = make_rollout(0, 5)
+                positions = rollout["rewards"].astype(np.int32)
+                rollout["states"]["position"] = positions
+                rollout["next_states"]["position"] = positions + 1
+                rollout["action"]["mode"] = (positions % 2).astype(np.int64)
+                memory.add(rollout)
                 for rank, size in enumerate((2, 3)):
                     batch = memory.get_batch(rank, 2)
-                    self.assertEqual(batch["states"].shape, (size, 1))
+                    states = batch["states"]["state"]
+                    self.assertEqual(states.shape, (size, 1))
                     rewards = batch["rewards"]
-                    np.testing.assert_array_equal(batch["states"][:, 0], rewards)
+                    np.testing.assert_array_equal(states[:, 0], rewards)
+                    positions = batch["states"]["position"]
+                    next_positions = batch["next_states"]["position"]
+                    self.assertEqual(positions.dtype, np.int32)
+                    np.testing.assert_array_equal(positions, rewards)
+                    np.testing.assert_array_equal(next_positions, rewards + 1)
                     hidden_states = batch["hidden_state"][:, 0]
                     np.testing.assert_array_equal(hidden_states, rewards * 2)
                     expected_actions = np.stack((rewards, -rewards), axis=-1)
-                    np.testing.assert_array_equal(batch["actions"], expected_actions)
+                    actions = batch["actions"]["action"]
+                    modes = batch["actions"]["mode"]
+                    self.assertEqual(modes.dtype, np.int64)
+                    np.testing.assert_array_equal(actions, expected_actions)
+                    np.testing.assert_array_equal(modes, rewards % 2)
                     if isinstance(memory, PrioritizedReplayBuffer):
                         np.testing.assert_array_equal(batch["indices"], rewards)
                         np.testing.assert_allclose(batch["weights"], np.ones(size))
@@ -508,10 +536,8 @@ class ReplayBufferTest(unittest.TestCase):
 
     def test_prioritized_updates_rebuild_deep_ancestor_paths(self):
         memory = PrioritizedReplayBuffer(
-            state_dim=1,
-            state_dtype=np.float32,
-            action_dim=2,
-            is_continuous=True,
+            obs_spec=OBS_SPEC,
+            action_spec=CONTINUOUS_SPEC,
             max_size=257,
             alpha=1.0,
         )
@@ -547,10 +573,8 @@ class ReplayBufferTest(unittest.TestCase):
             for capacity, count in ((1, 1), (5, 3), (5, 5)):
                 with self.subTest(alpha=alpha, capacity=capacity, count=count):
                     memory_kwargs = {
-                        "state_dim": 1,
-                        "state_dtype": np.float32,
-                        "action_dim": 2,
-                        "is_continuous": True,
+                        "obs_spec": OBS_SPEC,
+                        "action_spec": CONTINUOUS_SPEC,
                         "batch_size": 1,
                         "max_size": capacity,
                         "alpha": alpha,
@@ -585,10 +609,8 @@ class ReplayBufferTest(unittest.TestCase):
 
     def test_prioritized_sampling_roundoff_cannot_select_padding(self):
         memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
-            "is_continuous": True,
+            "obs_spec": OBS_SPEC,
+            "action_spec": CONTINUOUS_SPEC,
             "batch_size": 1,
             "max_size": 3,
             "alpha": 1.0,
@@ -613,10 +635,8 @@ class ReplayBufferTest(unittest.TestCase):
 
     def test_prioritized_updates_filter_stale_rows_before_duplicate_reduction(self):
         memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
-            "is_continuous": True,
+            "obs_spec": OBS_SPEC,
+            "action_spec": CONTINUOUS_SPEC,
             "batch_size": 5,
             "max_size": 5,
             "alpha": 1.0,
@@ -648,10 +668,8 @@ class ReplayBufferTest(unittest.TestCase):
 
     def test_prioritized_oversized_rollout_invalidates_sampled_generations(self):
         memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
-            "is_continuous": True,
+            "obs_spec": OBS_SPEC,
+            "action_spec": CONTINUOUS_SPEC,
             "batch_size": 5,
             "max_size": 5,
             "beta_anneal_steps": 2,

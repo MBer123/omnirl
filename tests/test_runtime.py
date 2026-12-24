@@ -20,6 +20,13 @@ from omnirl.runtime.weight_store import WeightStore
 from omnirl.utils import tree_map
 
 
+SCALAR_OBS = {"state": {"shape": (1,), "dtype": np.float32}}
+VECTOR_OBS = {"state": {"shape": (4,), "dtype": np.float32}}
+DISCRETE = {"action": {"type": "discrete", "shape": (), "dtype": np.int64, "n": 2}}
+CONTINUOUS = {"action": {"type": "continuous", "shape": (1,), "dtype": np.float32}}
+CONTINUOUS_PAIR = {"action": {**CONTINUOUS["action"], "shape": (2,)}}
+
+
 @ray.remote
 class MetricEvaluator:
     """Evaluator double returning fixed metrics.
@@ -209,10 +216,13 @@ class RecurrentReplayTestCase(unittest.TestCase):
         states = np.array([[1, -3, -2], [-4, 0.5, 4]], dtype=np.float32)
         next_states = np.array([[8, -2, 3], [0.5, -7, 5]], dtype=np.float32)
         hidden = np.array([[[0.3, -0.7]], [[-0.5, 0.9]]], dtype=np.float32)
+        actions = np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int64)
+        self.states = {"state": torch.from_numpy(states).reshape(-1, 1)}
+        self.next_states = {"state": torch.from_numpy(next_states).reshape(-1, 1)}
         self.batch = {
-            "states": states[..., None],
-            "next_states": next_states[..., None],
-            "actions": np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int64),
+            "states": {"state": states[..., None]},
+            "next_states": {"state": next_states[..., None]},
+            "actions": {"action": actions},
             "rewards": np.array([[0, -1, 2], [1, 2, -1]], dtype=np.float32),
             "terminals": np.array([[False, False, False], [False, True, False]]),
             "dones": np.array([[True, False, False], [False, True, False]]),
@@ -220,8 +230,8 @@ class RecurrentReplayTestCase(unittest.TestCase):
         }
 
     def episode_outputs(self, network, successor=False):
-        states = torch.from_numpy(self.batch["states"])
-        next_states = torch.from_numpy(self.batch["next_states"])
+        states = torch.from_numpy(self.batch["states"]["state"])
+        next_states = torch.from_numpy(self.batch["next_states"]["state"])
         outputs = []
         for row, starts in enumerate(((0, 1, 1), (0, 0, 2))):
             for step, start in enumerate(starts):
@@ -235,7 +245,7 @@ class RecurrentReplayTestCase(unittest.TestCase):
                 if successor:
                     following = next_states[row : row + 1, step : step + 1]
                     prefix = torch.cat((prefix, following), dim=1)
-                values, _ = network(prefix, initial)
+                values, _ = network({"state": prefix}, initial)
                 outputs.append(values)
         return tree_map(lambda *steps: torch.cat(steps), *outputs)
 
@@ -253,7 +263,7 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
             # Double Q's greedy action depends on which network supplies the history.
             torch.manual_seed(947)
             options = dict(network_kwargs=network, ckpt_dir=ckpt_dir, **kwargs)
-            learner = learner_class(1, 2, **options)
+            learner = learner_class(SCALAR_OBS, DISCRETE, **options)
         with torch.no_grad():
             for parameter in learner.q_target.parameters():
                 parameter.add_(0.8)
@@ -296,7 +306,8 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                     targets = rewards + learner.gamma * successors
 
                 predictions = self.episode_outputs(learner.q_eval)
-                predictions = predictions[torch.arange(6), batch["actions"].flatten()]
+                actions = batch["actions"]["action"].flatten()
+                predictions = predictions[torch.arange(6), actions]
                 losses = torch.nn.functional.smooth_l1_loss(
                     predictions, targets, reduction="none"
                 )
@@ -312,7 +323,7 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                     np.testing.assert_allclose(feedback["td_errors"], errors, atol=1e-6)
                     memory_class = agent.Memory.__ray_metadata__.modified_class
                     memory = memory_class(
-                        1, np.float32, 2, max_size=6, collection_fragment_length=3
+                        SCALAR_OBS, DISCRETE, max_size=6, collection_fragment_length=3
                     )
                     memory.add({**batch, "action": batch["actions"], "extra_data": {}})
                     memory.on_learn([feedback])
@@ -328,7 +339,7 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
         )
         batch = self.batch
         rows = torch.arange(6)
-        actions = batch["actions"].flatten()
+        actions = batch["actions"]["action"].flatten()
         rewards = torch.from_numpy(batch["rewards"].flatten())
         terminals = torch.from_numpy(batch["terminals"].flatten())
         for agent, options in cases:
@@ -364,7 +375,7 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
 
 
 class RecurrentActorCriticTestCase(RecurrentReplayTestCase):
-    def make_learner(self, agent, action_dim=1, **kwargs):
+    def make_learner(self, agent, action_spec=CONTINUOUS, **kwargs):
         network = {
             "actor": {"layer_type": "LSTM", "lstm_hidden_dim": 2},
             "critic": {"layer_type": "MLP", "mlp_hidden_dims": [4]},
@@ -378,7 +389,31 @@ class RecurrentActorCriticTestCase(RecurrentReplayTestCase):
         ):
             torch.manual_seed(37)
             options = dict(network_kwargs=network, ckpt_dir=ckpt_dir)
-            return learner_class(1, action_dim, **options, **kwargs)
+            return learner_class(SCALAR_OBS, action_spec, **options, **kwargs)
+
+
+class RecurrentIMPALATest(RecurrentActorCriticTestCase):
+    def test_single_step_bootstraps_truncation_but_not_termination(self):
+        from omnirl.algorithms.off_policy import impala
+
+        learner = self.make_learner(impala, DISCRETE, gamma=0.5)
+        with torch.no_grad():
+            for parameter in learner.actor.parameters():
+                parameter.zero_()
+            learner.critic.output.weight.zero_()
+            learner.critic.output.bias.fill_(2.0)
+
+        batch = tree_map(lambda values: values[:, :1], self.batch)
+        batch["rewards"] = np.full((2, 1), 2.0, dtype=np.float32)
+        batch["log_probs"] = np.full((2, 1), -np.log(2), dtype=np.float32)
+        batch["dones"] = np.ones((2, 1), dtype=np.bool_)
+        batch["terminals"] = np.array([[False], [True]])
+        result = learner.learn(batch)
+
+        # With V = 2, the truncated and terminal targets are 3 and 2.
+        self.assertEqual(result["trained_samples"], 2)
+        self.assertAlmostEqual(result["log"]["actor_loss"], np.log(2) / 2)
+        self.assertAlmostEqual(result["log"]["critic_loss"], 0.5)
 
 
 class RecurrentDDPGTest(RecurrentActorCriticTestCase):
@@ -393,29 +428,29 @@ class RecurrentDDPGTest(RecurrentActorCriticTestCase):
                     parameter.add_(0.3)
 
         batch = self.batch
-        actions = batch["states"] / 5
+        actions = batch["states"]["state"] / 5
         replay_options = dict(batch_size=6, max_size=6, collection_fragment_length=3)
         memory_class = ddpg.Memory.__ray_metadata__.modified_class
-        memory = memory_class(1, np.float32, 1, is_continuous=True, **replay_options)
-        memory.add({**batch, "action": actions, "extra_data": {}})
-        states = torch.from_numpy(batch["states"]).flatten(0, 1)
-        next_states = torch.from_numpy(batch["next_states"]).flatten(0, 1)
+        memory = memory_class(SCALAR_OBS, CONTINUOUS, **replay_options)
+        memory.add({**batch, "action": {"action": actions}, "extra_data": {}})
+        states = self.states
+        next_states = self.next_states
         rewards = torch.from_numpy(batch["rewards"]).flatten()
         terminals = torch.from_numpy(batch["terminals"]).flatten()
         with torch.no_grad():
             following = self.episode_outputs(learner.target_actor, successor=True)
-            next_q = learner.target_critic(next_states, following).flatten()
+            next_q = learner.target_critic(next_states, action=following).flatten()
             targets = rewards + learner.gamma * next_q.masked_fill(terminals, 0)
 
         reference_critic = copy.deepcopy(learner.critic)
         optimizer = torch.optim.Adam(reference_critic.parameters(), lr=critic_lr)
-        replay_actions = torch.from_numpy(actions).flatten(0, 1)
-        predicted = reference_critic(states, replay_actions).flatten()
+        replay_actions = {"action": torch.from_numpy(actions).flatten(0, 1)}
+        predicted = reference_critic(states, action=replay_actions).flatten()
         critic_loss = torch.nn.functional.mse_loss(predicted, targets)
         critic_loss.backward()
         optimizer.step()
         policy_actions = self.episode_outputs(learner.actor)
-        actor_loss = -reference_critic(states, policy_actions).mean()
+        actor_loss = -reference_critic(states, action=policy_actions).mean()
         actor_weight = learner.actor.layers.lstm.weight_hh_l0
         actor_gradient = torch.autograd.grad(actor_loss, actor_weight)[0]
         critic_gradient = reference_critic.layers[0].weight.grad
@@ -435,28 +470,93 @@ class RecurrentDDPGTest(RecurrentActorCriticTestCase):
 
 
 class RecurrentTD3Test(RecurrentActorCriticTestCase):
+    def test_delayed_actor_update_and_checkpoint(self):
+        from omnirl.algorithms.off_policy import td3
+
+        obs_spec = {**SCALAR_OBS, "speed": SCALAR_OBS["state"]}
+        bounds = {"low": -1.0, "high": 1.0}
+        action_spec = {
+            "turn": {**CONTINUOUS["action"], **bounds},
+            "thrust": {**CONTINUOUS_PAIR["action"], **bounds},
+        }
+        fields = {"state": None, "speed": None}
+        actor = {**fields, "layer_type": "LSTM", "lstm_hidden_dim": 2}
+        critic = {**fields, "layer_type": "MLP", "mlp_hidden_dims": [4]}
+        head = {"layer_type": "MLP", "mlp_hidden_dims": [8]}
+        network = {
+            "actor": {**head, "encoders": actor},
+            "critic": {**head, "encoders": critic},
+        }
+        batch = self.batch
+        for key in ("states", "next_states"):
+            batch[key]["speed"] = batch[key]["state"] / 2
+        turn = batch["states"]["state"] / 5
+        thrust = np.concatenate((turn, -turn), axis=2)
+        batch["actions"] = {"thrust": thrust, "turn": turn}
+        learner_class = td3.Learner.__ray_metadata__.modified_class
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            torch.manual_seed(37)
+            options = dict(ckpt_dir=ckpt_dir, tau=0.25)
+            learner = learner_class(obs_spec, action_spec, network, **options)
+            weight = learner.actor.encoder.fusion.lstm.weight_ih_l0
+            initial = weight.detach().clone()
+            learner.learn(batch)
+            torch.testing.assert_close(weight, initial)
+            self.assertFalse(learner.actor_optimizer.state)
+            learner.learn(batch)
+            self.assertFalse(torch.equal(weight, initial))
+            target = learner.target_actor.encoder.fusion.lstm.weight_ih_l0
+            torch.testing.assert_close(target, initial.lerp(weight, learner.tau))
+
+            learner.save_checkpoint()
+            restored = learner_class(obs_spec, action_spec, network, **options)
+            checkpoint = restored.load_checkpoint()
+            self.assertEqual(checkpoint["version"], 2)
+            torch.testing.assert_close(checkpoint["weights"], learner.get_weights())
+            for name in ("actor", "critic_1", "critic_2"):
+                for key in (name, f"target_{name}", f"{name}_optimizer"):
+                    expected = getattr(learner, key).state_dict()
+                    actual = getattr(restored, key).state_dict()
+                    torch.testing.assert_close(actual, expected)
+
+            policy = td3.Policy(obs_spec, action_spec, network)
+            policy.set_weights(**checkpoint)
+            inputs = tree_map(lambda values: values[:, 0], batch["states"])
+            chosen = policy.choose_action(inputs)
+            with torch.no_grad():
+                states = tree_map(torch.from_numpy, inputs)
+                expected, hidden = learner.actor(states)
+            torch.testing.assert_close(chosen["hidden_states"], hidden)
+            for name, value in expected.items():
+                np.testing.assert_allclose(chosen["env_action"][name], value.numpy())
+
     def test_smoothed_twin_targets_and_delayed_updates(self):
         from omnirl.algorithms.off_policy import td3
 
         learner = self.make_learner(td3, tau=0.25, delay_time=2)
         batch = self.batch
-        batch["actions"] = batch["states"] / 5
-        states = torch.from_numpy(batch["states"]).flatten(0, 1)
-        next_states = torch.from_numpy(batch["next_states"]).flatten(0, 1)
-        actions = torch.from_numpy(batch["actions"]).flatten(0, 1)
+        batch["actions"] = {"action": batch["states"]["state"] / 5}
+        states = self.states
+        next_states = self.next_states
+        actions = {"action": torch.from_numpy(batch["actions"]["action"]).flatten(0, 1)}
         rewards = torch.from_numpy(batch["rewards"]).flatten()
         terminals = torch.from_numpy(batch["terminals"]).flatten()
         draws = torch.tensor([4.0, -4.0, 0.4, -0.5, 0.3, 3.0])[:, None]
         with torch.no_grad():
             # Exercise action clipping and make both critics supply target values.
-            learner.target_actor.output.bias.add_(0.9)
-            learner.target_critic_2.output[-1].bias.sub_(0.6)
+            learner.target_actor.heads["action"].bias.add_(0.9)
+            learner.target_critic_2.output.bias.sub_(0.6)
             following = self.episode_outputs(learner.target_actor, successor=True)
             clip = learner.noise_clip
             noise = (learner.policy_noise * draws).clamp(-clip, clip)
-            smoothed = (following + noise).clamp(-1, 1)
-            q1 = learner.target_critic_1(next_states, smoothed).flatten()
-            q2 = learner.target_critic_2(next_states, smoothed).flatten()
+            smoothed = {"action": (following["action"] + noise).clamp(-1, 1)}
+            q1 = learner.target_critic_1(next_states, action=smoothed).flatten()
+            q2 = learner.target_critic_2(next_states, action=smoothed).flatten()
             targets = rewards + learner.gamma * q1.minimum(q2).masked_fill(terminals, 0)
 
         online = (learner.actor, learner.critic_1, learner.critic_2)
@@ -471,7 +571,9 @@ class RecurrentTD3Test(RecurrentActorCriticTestCase):
         original_actor = vector(reference_actor.parameters()).detach()
         for version in (1, 2):
             with torch.no_grad():
-                predicted = [net(states, actions).flatten() for net in online[1:]]
+                predicted = [
+                    net(states, action=actions).flatten() for net in online[1:]
+                ]
                 errors = torch.stack(predicted) - targets
                 critic_loss = errors.square().mean().item()
             forward = Mock(wraps=learner.actor.forward)
@@ -491,7 +593,7 @@ class RecurrentTD3Test(RecurrentActorCriticTestCase):
                 self.assertEqual(log["actor_loss"], 0)
                 torch.testing.assert_close(actor_weights, original_actor)
             else:
-                self.assertEqual(forward.call_count, batch["states"].shape[1])
+                self.assertEqual(forward.call_count, batch["states"]["state"].shape[1])
                 self.assertFalse(torch.equal(actor_weights, original_actor))
             tau = 0 if version == 1 else learner.tau
             for initial, source, target in zip(before, online, target_nets):
@@ -499,7 +601,7 @@ class RecurrentTD3Test(RecurrentActorCriticTestCase):
                 torch.testing.assert_close(vector(target.parameters()), expected)
 
         policy_actions = self.episode_outputs(reference_actor)
-        actor_loss = -learner.critic_1(states, policy_actions).mean()
+        actor_loss = -learner.critic_1(states, action=policy_actions).mean()
         weight = reference_actor.layers.lstm.weight_hh_l0
         gradient = torch.autograd.grad(actor_loss, weight)[0]
         self.assertGreater(gradient.norm().item(), 0)
@@ -508,37 +610,137 @@ class RecurrentTD3Test(RecurrentActorCriticTestCase):
         torch.testing.assert_close(actor_weight.grad, gradient)
 
 
+class HybridSACTest(unittest.TestCase):
+    def test_joint_action_order_and_soft_value(self):
+        from omnirl.algorithms.off_policy import sac
+
+        learner_class = sac.Learner.__ray_metadata__.modified_class
+        action_spec = {
+            "gear": DISCRETE["action"],
+            "force": CONTINUOUS["action"],
+            "mode": {**DISCRETE["action"], "n": 3},
+        }
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": [4]}
+        network = {"actor": mlp, "critic": mlp}
+        alpha = {"mode": 0.125, "force": 0.5, "gear": 0.25}
+        targets = {"mode": 0.6, "force": -1.5, "gear": 0.65}
+        thread_settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **thread_settings),
+        ):
+            options = dict(ckpt_dir=ckpt_dir, gamma=1.0, critic_lr=0.0)
+            options.update(alpha=alpha, target_entropy=targets)
+            learner = learner_class(SCALAR_OBS, action_spec, network, **options)
+
+        temperatures = torch.tensor([0.25, 0.5, 0.125])
+        target = torch.tensor([0.65, -1.5, 0.6])
+        torch.testing.assert_close(learner.log_alpha.exp(), temperatures)
+        torch.testing.assert_close(learner.target_entropy, target)
+
+        gear = torch.tensor([[0.25, 0.75]]).log().requires_grad_()
+        mode = torch.tensor([[0.2, 0.3, 0.5]]).log().requires_grad_()
+        mean = torch.tensor([[0.4]], requires_grad=True)
+        output = {
+            "gear": {"logits": gear},
+            "force": {"mean": mean, "log_std": torch.zeros_like(mean)},
+            "mode": {"logits": mode},
+        }
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(53)
+            actions, weights, logs = learner._sample_actions(output, True)
+
+        joint = torch.tensor([[0.05, 0.075, 0.125, 0.15, 0.225, 0.375]])
+        force = actions["force"]
+        self.assertTrue(force.requires_grad)
+        normal = torch.distributions.Normal(mean, 1.0)
+        log_force = normal.log_prob(force.atanh()) - (1 - force.square() + 1e-6).log()
+        log_gear = (gear.exp() * gear).sum()
+        log_mode = (mode.exp() * mode).sum()
+        expected_logs = torch.stack([log_gear, log_force.squeeze(), log_mode])
+        torch.testing.assert_close(weights, joint)
+        torch.testing.assert_close(logs, expected_logs[None, :])
+
+        q1 = torch.arange(6, dtype=torch.float32).unsqueeze(0)
+        q2 = 5 - q1
+        with torch.no_grad():
+            for critic in (learner.critic_1, learner.target_critic_1):
+                critic.output.weight.zero_()
+                critic.output.bias.copy_(q1[0])
+            for critic in (learner.critic_2, learner.target_critic_2):
+                critic.output.weight.zero_()
+                critic.output.bias.copy_(q2[0])
+
+        expected = (joint * q1.minimum(q2)).sum() - temperatures @ expected_logs
+        # Gear 1 and mode 0 select index 3. Offset the soft value for a target of 3.
+        batch = {
+            "states": {"state": [[0.0]]},
+            "next_states": {"state": [[0.0]]},
+            "actions": {"gear": [1], "force": force.detach().numpy(), "mode": [0]},
+            "rewards": [3.0 - expected.item()],
+            "terminals": [False],
+        }
+        samples = actions, weights, logs
+        with patch.object(learner, "_sample_actions", return_value=samples):
+            result = learner.learn(batch)
+
+        value = -torch.tensor(result["log"]["actor_loss"])
+        torch.testing.assert_close(value, expected)
+        torch.testing.assert_close(learner.log_alpha.grad, -expected_logs - target)
+        updated = learner.log_alpha.exp()
+        self.assertGreater(updated[0], temperatures[0])
+        self.assertLess(updated[2], temperatures[2])
+        for parameter in (gear, mode, mean):
+            self.assertGreater(parameter.grad.norm().item(), 0)
+        self.assertEqual(2 * result["log"]["critic_loss"], 1.0)
+        expected_grad = torch.zeros(6)
+        expected_grad[3] = -2.0
+        torch.testing.assert_close(learner.critic_2.output.bias.grad, expected_grad)
+
+
 class RecurrentSACTest(RecurrentActorCriticTestCase):
+    def test_default_field_temperatures(self):
+        from omnirl.algorithms.off_policy import sac
+
+        spec = {"gear": DISCRETE["action"], "move": CONTINUOUS_PAIR["action"]}
+        learner = self.make_learner(sac, spec)
+        params = learner.alpha_optimizer.param_groups[0]["params"]
+        self.assertIs(params[0], learner.log_alpha)
+        torch.testing.assert_close(learner.log_alpha.exp(), torch.tensor([0.1, 0.1]))
+        expected = [0.6 * np.log(2), -2.0]
+        np.testing.assert_allclose(learner.target_entropy, expected)
+
     def policy_terms(self, actor, successor=False):
-        output = self.episode_outputs(actor, successor)
-        if isinstance(output, tuple):
-            mean, log_std = output
+        output = self.episode_outputs(actor, successor)["action"]
+        if "mean" in output:
+            mean, log_std = output["mean"], output["log_std"]
             dist = torch.distributions.Normal(mean, log_std.exp())
             sample = dist.sample() if successor else dist.rsample()
             action = sample.tanh()
             correction = (1 - action.square() + 1e-6).log()
             log_probs = (dist.log_prob(sample) - correction).sum(-1, keepdim=True)
-            return action, 1, log_probs
-        log_probs = output.log_softmax(dim=-1)
+            return {"action": action}, 1, log_probs
+        log_probs = output["logits"].log_softmax(dim=-1)
         return None, log_probs.exp(), log_probs
 
     @staticmethod
     def policy_expectations(critics, states, policy):
         action, weights, log_probs = policy
-        inputs = (states,) if action is None else (states, action)
-        q1, q2 = (critic(*inputs) for critic in critics)
+        q1, q2 = (critic(states, action=action) for critic in critics)
         return (weights * q1.minimum(q2)).sum(-1), (weights * log_probs).sum(-1)
 
     def test_losses_and_gradients_match_episode_prefixes(self):
         from omnirl.algorithms.off_policy import sac
 
-        states = torch.from_numpy(self.batch["states"]).flatten(0, 1)
-        next_states = torch.from_numpy(self.batch["next_states"]).flatten(0, 1)
+        states = self.states
+        next_states = self.next_states
         rewards = torch.from_numpy(self.batch["rewards"]).flatten()
         terminals = torch.from_numpy(self.batch["terminals"]).flatten()
         for continuous in (True, False):
             with self.subTest(continuous=continuous), torch.random.fork_rng(devices=[]):
-                learner = self.make_learner(sac, action_dim=2, is_continuous=continuous)
+                spec = CONTINUOUS_PAIR if continuous else DISCRETE
+                learner = self.make_learner(sac, action_spec=spec)
                 actor = copy.deepcopy(learner.actor)
                 log_alpha = learner.log_alpha.detach().clone()
                 alpha = log_alpha.exp()
@@ -546,9 +748,10 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
                 targets = (learner.target_critic_1, learner.target_critic_2)
                 batch = self.batch.copy()
                 if continuous:
-                    features = batch["states"] / 5
-                    batch["actions"] = np.concatenate((features, -features), axis=-1)
-                actions = torch.from_numpy(batch["actions"]).flatten(0, 1)
+                    features = batch["states"]["state"] / 5
+                    pair = np.concatenate((features, -features), axis=-1)
+                    batch["actions"] = {"action": pair}
+                actions = torch.from_numpy(batch["actions"]["action"]).flatten(0, 1)
                 torch.manual_seed(53)
                 with torch.no_grad():
                     for target in targets:
@@ -561,7 +764,10 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
                     soft_value = (next_q - alpha * next_log).masked_fill(terminals, 0)
                     expected = rewards + learner.gamma * soft_value
                     if continuous:
-                        predicted = [net(states, actions).flatten() for net in critics]
+                        inputs = {"action": actions}
+                        predicted = [
+                            net(states, action=inputs).flatten() for net in critics
+                        ]
                     else:
                         rows = torch.arange(len(actions))
                         predicted = [net(states)[rows, actions] for net in critics]
@@ -591,34 +797,59 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
 
 class RecurrentTQCTest(RecurrentActorCriticTestCase):
     def sample_actions(self, actor, successor=False):
-        mean, log_std = self.episode_outputs(actor, successor)
-        dist = torch.distributions.Normal(mean, log_std.exp())
-        sample = dist.sample() if successor else dist.rsample()
-        actions = sample.tanh()
-        correction = (1 - actions.square() + 1e-6).log()
-        return actions, (dist.log_prob(sample) - correction).sum(-1, keepdim=True)
+        output = self.episode_outputs(actor, successor)
+        actions = {}
+        logs = []
+        for name, params in output.items():
+            mean, log_std = params["mean"], params["log_std"]
+            dist = torch.distributions.Normal(mean, log_std.exp())
+            sample = dist.sample() if successor else dist.rsample()
+            actions[name] = sample.tanh()
+            correction = (1 - actions[name].square() + 1e-6).log()
+            logs.append((dist.log_prob(sample) - correction).sum(-1))
+        return actions, torch.stack(logs, dim=1)
 
     def test_sequence_quantile_targets_and_policy_gradient(self):
         from omnirl.algorithms.off_policy import tqc
 
         learner = self.make_learner(tqc, num_critics=2, num_quantiles=3, drop_per_net=1)
-        self.batch["actions"] = self.batch["states"] / 5
-        states = torch.from_numpy(self.batch["states"]).flatten(0, 1)
-        next_states = torch.from_numpy(self.batch["next_states"]).flatten(0, 1)
+        self.batch["actions"] = {"action": self.batch["states"]["state"] / 5}
+        self.check_update(learner)
+
+    def test_multiple_continuous_fields(self):
+        from omnirl.algorithms.off_policy import tqc
+
+        spec = {"turn": CONTINUOUS["action"], "thrust": CONTINUOUS_PAIR["action"]}
+        alpha = {"thrust": 0.5, "turn": 0.25}
+        options = dict(num_critics=2, num_quantiles=3, drop_per_net=1)
+        learner = self.make_learner(tqc, spec, alpha=alpha, **options)
+        torch.testing.assert_close(learner.log_alpha.exp(), torch.tensor([0.25, 0.5]))
+        torch.testing.assert_close(learner.target_entropy, torch.tensor([-1.0, -2.0]))
+        turn = self.batch["states"]["state"] / 5
+        thrust = np.concatenate((turn, -turn), axis=2)
+        self.batch["actions"] = {"turn": turn, "thrust": thrust}
+        self.check_update(learner)
+
+    def check_update(self, learner):
+        states = self.states
+        next_states = self.next_states
         rewards = torch.from_numpy(self.batch["rewards"]).reshape(-1, 1)
         terminals = torch.from_numpy(self.batch["terminals"]).reshape(-1, 1)
         actor = copy.deepcopy(learner.actor)
         log_alpha = learner.log_alpha.detach().clone()
+        alpha = log_alpha.exp()[:, None]
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(53)
             with torch.no_grad():
                 # The two largest quantiles can both come from the same critic.
-                learner.target_critics[0].output[-1].bias.add_(2.0)
+                learner.target_critics[0].output.bias.add_(2.0)
                 next_actions, next_logs = self.sample_actions(actor, successor=True)
                 critics = learner.target_critics
-                quantiles = [net(next_states, next_actions) for net in critics]
+                quantiles = [
+                    net(next_states, action=next_actions).squeeze(1) for net in critics
+                ]
                 kept = torch.cat(quantiles, dim=1).topk(4, largest=False).values
-                following = kept - log_alpha.exp() * next_logs
+                following = kept - next_logs @ alpha
                 targets = rewards + learner.gamma * following.masked_fill(terminals, 0)
             current_actions, logs = self.sample_actions(actor)
             torch.manual_seed(53)
@@ -630,10 +861,14 @@ class RecurrentTQCTest(RecurrentActorCriticTestCase):
         self.assertEqual(loss.call_count, learner.num_critics)
         for loss_call in loss.call_args_list:
             torch.testing.assert_close(loss_call.args[1], targets)
-        current = [net(states, current_actions) for net in learner.critics]
+        current = [
+            net(states, action=current_actions).squeeze(1) for net in learner.critics
+        ]
         mean_q = torch.cat(current, dim=1).mean(dim=1, keepdim=True)
-        actor_loss = (log_alpha.exp() * logs - mean_q).mean()
-        temp_loss = -log_alpha * (logs.mean() + learner.target_entropy)
+        actor_loss = (logs @ alpha - mean_q).mean()
+        temp_grad = -logs.detach().mean(dim=0) - learner.target_entropy
+        temp_loss = log_alpha @ temp_grad
+        torch.testing.assert_close(learner.log_alpha.grad, temp_grad)
         weight = actor.layers.lstm.weight_hh_l0
         gradient = torch.autograd.grad(actor_loss, weight)[0]
         self.assertGreater(gradient.norm().item(), 0)
@@ -839,9 +1074,8 @@ class RuntimeTest(unittest.TestCase):
 
     def test_replay_buffer(self):
         memory_kwargs = {
-            "state_dim": 4,
-            "state_dtype": np.float32,
-            "action_dim": 2,
+            "obs_spec": VECTOR_OBS,
+            "action_spec": DISCRETE,
             "batch_size": 2,
             "warmup_size": 2,
             "max_size": 8,
@@ -851,11 +1085,11 @@ class RuntimeTest(unittest.TestCase):
 
         hidden_states = np.array([[[0, 0], [1, -1], [2, -2]]], dtype=np.float32)
         rollout = {
-            "states": np.zeros((1, 3, 4), dtype=np.float32),
-            "next_states": np.ones((1, 3, 4), dtype=np.float32),
+            "states": {"state": np.zeros((1, 3, 4), dtype=np.float32)},
+            "next_states": {"state": np.ones((1, 3, 4), dtype=np.float32)},
             "rewards": np.arange(3, dtype=np.float32).reshape(1, 3),
             "terminals": np.zeros((1, 3), dtype=np.bool_),
-            "action": np.zeros((1, 3), dtype=np.int64),
+            "action": {"action": np.zeros((1, 3), dtype=np.int64)},
             "extra_data": {
                 "hidden_state": hidden_states,
             },
@@ -864,8 +1098,8 @@ class RuntimeTest(unittest.TestCase):
 
         self.assertTrue(ray.get(memory.ready.remote()))
         batch = ray.get(memory.get_batch.remote(0, 1))
-        self.assertEqual(batch["states"].shape, (2, 4))
-        self.assertEqual(batch["actions"].shape, (2,))
+        self.assertEqual(batch["states"]["state"].shape, (2, 4))
+        self.assertEqual(batch["actions"]["action"].shape, (2,))
         self.assertNotIn("extra_data", batch)
         rewards = batch["rewards"]
         expected_hidden_states = np.stack((rewards, -rewards), axis=-1)
@@ -876,9 +1110,8 @@ class RuntimeTest(unittest.TestCase):
 
     def test_prioritized_replay_buffer(self):
         memory_kwargs = {
-            "state_dim": 4,
-            "state_dtype": np.float32,
-            "action_dim": 2,
+            "obs_spec": VECTOR_OBS,
+            "action_spec": DISCRETE,
             "batch_size": 2,
             "warmup_size": 2,
             "max_size": 8,
@@ -888,11 +1121,11 @@ class RuntimeTest(unittest.TestCase):
 
         hidden_states = np.array([[[0, 0], [1, -1], [2, -2]]], dtype=np.float32)
         rollout = {
-            "states": np.zeros((1, 3, 4), dtype=np.float32),
-            "next_states": np.ones((1, 3, 4), dtype=np.float32),
+            "states": {"state": np.zeros((1, 3, 4), dtype=np.float32)},
+            "next_states": {"state": np.ones((1, 3, 4), dtype=np.float32)},
             "rewards": np.arange(3, dtype=np.float32).reshape(1, 3),
             "terminals": np.zeros((1, 3), dtype=np.bool_),
-            "action": np.zeros((1, 3), dtype=np.int64),
+            "action": {"action": np.zeros((1, 3), dtype=np.int64)},
             "extra_data": {
                 "hidden_state": hidden_states,
             },
@@ -914,9 +1147,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(ray.get(memory.ready.remote()))
 
         weighted_memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
+            "obs_spec": SCALAR_OBS,
+            "action_spec": DISCRETE,
             "alpha": 1.0,
             "beta": 0.4,
             "beta_anneal_steps": 1,
@@ -926,11 +1158,11 @@ class RuntimeTest(unittest.TestCase):
         }
         weighted_memory = PrioritizedReplayBuffer.remote(**weighted_memory_kwargs)
         rollout = {
-            "states": np.zeros((1, 4, 1), dtype=np.float32),
-            "next_states": np.ones((1, 4, 1), dtype=np.float32),
+            "states": {"state": np.zeros((1, 4, 1), dtype=np.float32)},
+            "next_states": {"state": np.ones((1, 4, 1), dtype=np.float32)},
             "rewards": np.zeros((1, 4), dtype=np.float32),
             "terminals": np.zeros((1, 4), dtype=np.bool_),
-            "action": np.zeros((1, 4), dtype=np.int64),
+            "action": {"action": np.zeros((1, 4), dtype=np.int64)},
             "extra_data": {},
         }
         ray.get(weighted_memory.add.remote(rollout))
@@ -953,19 +1185,18 @@ class RuntimeTest(unittest.TestCase):
     def test_prioritized_replay_buffer_duplicate_updates(self):
         buffer_class = PrioritizedReplayBuffer.__ray_metadata__.modified_class
         memory_kwargs = {
-            "state_dim": 1,
-            "state_dtype": np.float32,
-            "action_dim": 2,
+            "obs_spec": SCALAR_OBS,
+            "action_spec": DISCRETE,
             "batch_size": 2,
             "max_size": 4,
         }
         memory = buffer_class(**memory_kwargs)
         rollout = {
-            "states": np.zeros((1, 2, 1), dtype=np.float32),
-            "next_states": np.ones((1, 2, 1), dtype=np.float32),
+            "states": {"state": np.zeros((1, 2, 1), dtype=np.float32)},
+            "next_states": {"state": np.ones((1, 2, 1), dtype=np.float32)},
             "rewards": np.zeros((1, 2), dtype=np.float32),
             "terminals": np.zeros((1, 2), dtype=np.bool_),
-            "action": np.zeros((1, 2), dtype=np.int64),
+            "action": {"action": np.zeros((1, 2), dtype=np.int64)},
             "extra_data": {},
         }
         memory.add(rollout)
@@ -1002,9 +1233,8 @@ class RuntimeTest(unittest.TestCase):
 
     def test_rollout_buffer(self):
         memory_kwargs = {
-            "state_dim": 4,
-            "state_dtype": np.float32,
-            "action_dim": 2,
+            "obs_spec": VECTOR_OBS,
+            "action_spec": DISCRETE,
             "batch_size": 5,
             "collection_fragment_length": 2,
         }
@@ -1021,12 +1251,12 @@ class RuntimeTest(unittest.TestCase):
 
         rollout = {
             "version": 0,
-            "states": np.arange(24, dtype=np.float32).reshape(3, 2, 4),
-            "next_states": np.ones((3, 2, 4), dtype=np.float32),
+            "states": {"state": np.arange(24, dtype=np.float32).reshape(3, 2, 4)},
+            "next_states": {"state": np.ones((3, 2, 4), dtype=np.float32)},
             "rewards": np.zeros((3, 2), dtype=np.float32),
             "terminals": np.zeros((3, 2), dtype=np.bool_),
             "dones": np.zeros((3, 2), dtype=np.bool_),
-            "action": np.zeros((3, 2), dtype=np.int64),
+            "action": {"action": np.zeros((3, 2), dtype=np.int64)},
             "extra_data": {
                 "log_probs": np.zeros((3, 2), dtype=np.float32),
             },
@@ -1035,10 +1265,11 @@ class RuntimeTest(unittest.TestCase):
 
         self.assertTrue(ray.get(memory.ready.remote()))
         batch = ray.get(memory.get_batch.remote(0, 1))
-        self.assertEqual(batch["states"].shape, (2, 2, 4))
+        self.assertEqual(batch["states"]["state"].shape, (2, 2, 4))
         self.assertEqual(batch["log_probs"].shape, (2, 2))
         self.assertNotIn("extra_data", batch)
-        np.testing.assert_array_equal(batch["states"], rollout["states"][:2])
+        expected_states = rollout["states"]["state"][:2]
+        np.testing.assert_array_equal(batch["states"]["state"], expected_states)
         stats = ray.get(memory.stats.remote())
         expected_stats = {
             "available_data": 4,
@@ -1063,17 +1294,17 @@ class RuntimeTest(unittest.TestCase):
         from omnirl.algorithms.off_policy.tqc import Learner as TQCLearner
 
         replay_batch = {
-            "states": np.random.randn(8, 4).astype(np.float32),
-            "actions": np.random.randint(0, 2, size=8, dtype=np.int64),
+            "states": {"state": np.random.randn(8, 4).astype(np.float32)},
+            "actions": {"action": np.random.randint(0, 2, size=8, dtype=np.int64)},
             "rewards": np.random.randn(8).astype(np.float32),
-            "next_states": np.random.randn(8, 4).astype(np.float32),
+            "next_states": {"state": np.random.randn(8, 4).astype(np.float32)},
             "terminals": np.zeros(8, dtype=np.bool_),
         }
         rollout_batch = {
-            "states": np.random.randn(2, 4, 4).astype(np.float32),
-            "actions": np.random.randint(0, 2, size=(2, 4), dtype=np.int64),
+            "states": {"state": np.random.randn(2, 4, 4).astype(np.float32)},
+            "actions": {"action": np.random.randint(0, 2, size=(2, 4), dtype=np.int64)},
             "rewards": np.random.randn(2, 4).astype(np.float32),
-            "next_states": np.random.randn(2, 4, 4).astype(np.float32),
+            "next_states": {"state": np.random.randn(2, 4, 4).astype(np.float32)},
             "terminals": np.zeros((2, 4), dtype=np.bool_),
             "dones": np.zeros((2, 4), dtype=np.bool_),
             "log_probs": np.zeros((2, 4), dtype=np.float32),
@@ -1091,8 +1322,8 @@ class RuntimeTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as ckpt_dir:
             base_learner_kwargs = {
-                "state_dim": 4,
-                "action_dim": 2,
+                "obs_spec": VECTOR_OBS,
+                "action_spec": DISCRETE,
                 "ckpt_dir": ckpt_dir,
                 "device": "cpu",
             }
@@ -1119,10 +1350,11 @@ class RuntimeTest(unittest.TestCase):
 
             continuous_batch = replay_batch.copy()
             continuous_actions = np.random.uniform(-1, 1, size=(8, 2))
-            continuous_batch["actions"] = continuous_actions.astype(np.float32)
+            continuous_actions = continuous_actions.astype(np.float32)
+            continuous_batch["actions"] = {"action": continuous_actions}
             continuous_kwargs = {
                 **actor_critic_kwargs,
-                "is_continuous": True,
+                "action_spec": CONTINUOUS_PAIR,
             }
             sac = SACLearner.remote(**continuous_kwargs)
             learn_tasks = [
