@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import DQNLearner
-from omnirl.networks import DeepQNetwork
+from omnirl.networks import QCriticNetwork
 
 
 @ray.remote
@@ -13,10 +13,9 @@ class Learner(DQNLearner):
     DDQN learner agent.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
         network_kwargs: Keyword arguments used to build the network.
-        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         tau: Soft update coefficient for target network.
@@ -32,10 +31,9 @@ class Learner(DQNLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
@@ -49,9 +47,9 @@ class Learner(DQNLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            network_builder=DeepQNetwork,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
+            network_builder=QCriticNetwork,
             network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
             gamma=gamma,
@@ -68,14 +66,8 @@ class Learner(DQNLearner):
 
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
-        states_tensor = torch.tensor(batch["states"], device=self.device)
-        actions_tensor = torch.tensor(batch["actions"], device=self.device)
-        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
-        next_states_tensor = torch.tensor(batch["next_states"], device=self.device)
-        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
-
-        states_tensor = states_tensor.float()
-        next_states_tensor = next_states_tensor.float()
+        tensors = self._prepare_batch(batch)
+        states, actions_tensor, rewards_tensor, next_states, terminals_tensor = tensors
 
         batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
@@ -83,19 +75,19 @@ class Learner(DQNLearner):
         if self.q_eval.recurrent:
             dones = torch.tensor(batch["dones"], device=self.device)
             q_pred, q_next_ddqn = self._sequence_q_values(
-                states=states_tensor,
-                next_states=next_states_tensor,
+                states=states,
+                next_states=next_states,
                 dones=dones,
                 initial_states=batch["initial_hidden_states"],
                 next_q_fn=self._double_q_values,
             )
         else:
             with torch.no_grad():
-                online_values = self.q_eval(next_states_tensor)
+                online_values = self.q_eval(next_states)
                 next_actions = online_values.argmax(dim=-1, keepdim=True)
-                next_q_values = self.q_target(next_states_tensor)
+                next_q_values = self.q_target(next_states)
                 q_next_ddqn = next_q_values.gather(-1, next_actions).squeeze(-1)
-            q_pred = self.train_q_eval(states_tensor)
+            q_pred = self.train_q_eval(states)
 
         with torch.no_grad():
             # Compute target values using the target network

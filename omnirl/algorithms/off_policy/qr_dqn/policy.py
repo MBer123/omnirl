@@ -1,8 +1,7 @@
-import numpy as np
 import torch
 
-from omnirl.algorithms.base.policy import EpsilonGreedyPolicy
-from omnirl.networks import QuantileQNetwork
+from omnirl.algorithms.base.policy import EpsilonGreedyPolicy, policy_inference
+from omnirl.networks import QuantileCriticNetwork
 
 
 class Policy(EpsilonGreedyPolicy):
@@ -10,29 +9,23 @@ class Policy(EpsilonGreedyPolicy):
     QR-DQN policy used for local inference.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
-        network_kwargs: Keyword arguments used to build the Q-network.
-        is_continuous: Whether the action space is continuous.
-        action_low: Lower bounds of the continuous action space.
-        action_high: Upper bounds of the continuous action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
+        network_kwargs: Keyword arguments used to build the network.
         epsilon_start: Initial epsilon for epsilon-greedy exploration.
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
-        num_quantiles: Number of quantiles used by the value distribution.
+        num_quantiles: Number of quantiles.
         use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
         device: Torch device to run the network on.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
-        action_low: np.ndarray | None = None,
-        action_high: np.ndarray | None = None,
         epsilon_start: float = 1.0,
         epsilon_end: float = 0.01,
         decay_steps: int = 100000,
@@ -47,15 +40,15 @@ class Policy(EpsilonGreedyPolicy):
         # Initialize online network
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
-        q_net = QuantileQNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
+        q_net = QuantileCriticNetwork(
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=layer_type,
             num_quantiles=num_quantiles,
             network_kwargs=network_kwargs,
         )
         super().__init__(
-            action_dim=action_dim,
+            action_spec=action_spec,
             epsilon_start=epsilon_start,
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
@@ -78,12 +71,11 @@ class Policy(EpsilonGreedyPolicy):
             new_epsilon = self.epsilon_start * self.epsilon_decay**self.version
             self.epsilon = max(self.epsilon_end, new_epsilon)
 
-    @torch.no_grad()
+    @policy_inference
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
-        state = torch.as_tensor(observations, device=self.device).float()
-        quantiles, hidden_states = self._forward(state, hidden_states)
+        quantiles, hidden_states = self._forward(observations, hidden_states)
         q_values = quantiles.mean(dim=-1)
 
-        action = torch.argmax(q_values, dim=-1)
-        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
+        env_action = self._greedy_action(q_values)
+        return {"env_action": env_action, "hidden_states": hidden_states}
