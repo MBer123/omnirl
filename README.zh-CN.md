@@ -131,11 +131,11 @@ ray start --head --port=6379
 ray start --address=<head-ip>:6379
 ```
 
-当 `runner.load_checkpoint` 为 `true` 时，重新执行相同的训练命令会从 `runner.ckpt_dir` 中的 `checkpoint.ckpt` 恢复训练。
+当 `runtime.runner.load_checkpoint` 为 `true` 时，重新执行相同的训练命令会从 `runtime.runner.ckpt_dir` 中的 `checkpoint.ckpt` 恢复训练。
 
 ### 输出
 
-每次运行都会将以下文件写入 `runner.ckpt_dir`：
+每次训练都会将以下文件写入 `runtime.runner.ckpt_dir`：
 
 - `checkpoint.ckpt`：用于恢复训练的完整 `Learner` 状态和优化器状态。
 - `agent_<version>.pth`：导出的策略权重。
@@ -144,17 +144,17 @@ ray start --address=<head-ip>:6379
 
 ## 评估
 
-在对应的 `test.yaml` 中设置 `runner.ckpt_dir` 和 `runner.eval_model`，然后运行：
+在对应的 `test.yaml` 中设置 `runtime.runner.ckpt_dir` 和 `runtime.runner.eval_model`，然后运行：
 
 ```bash
 omnirl --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-示例默认加载 `agent_391.pth`；调整训练更新次数后，请同步修改 `runner.eval_model`。
+示例默认加载 `agent_391.pth`。调整训练更新次数后，请同步修改 `runtime.runner.eval_model`。
 
-评估指标由所选环境模块定义。总评估回合数为 `evaluator.num_evaluators * evaluator.num_envs_per_evaluator * evaluator.num_episodes_per_env`。
+评估指标由所选环境模块定义。总评估回合数为 `runtime.evaluator.num_evaluators * runtime.evaluator.num_envs_per_evaluator * runtime.evaluator.num_episodes_per_env`。
 
-当环境模块支持交互式渲染时，请在测试配置中将 `env.render_mode` 设置为 `human`，并将 `evaluator.num_evaluators` 和 `evaluator.num_envs_per_evaluator` 都设置为 `1`。
+当环境模块支持交互式渲染时，请在测试配置中将 `env.backend.render_mode` 设置为 `human`，并将 `runtime.evaluator.num_evaluators` 和 `runtime.evaluator.num_envs_per_evaluator` 都设置为 `1`。
 
 ## 添加算法
 
@@ -171,10 +171,10 @@ __all__ = ["Learner", "Memory", "Policy"]
 算法模块需要提供：
 
 - `Learner`：继承 `omnirl.algorithms.base` 中的 `BaseLearner`，并包装为 Ray Actor，负责参数更新、检查点保存和带版本权重访问，可参考现有实现的接口。
-- `Policy`：继承 `omnirl.algorithms.base` 中的 `BasePolicy`，提供确定性 `choose_action(observations)` 和探索性 `sample_action(observations)` 方法。两者均接收批量观测，输入和输出必须保留首维 batch 维度，即使 batch 大小为 1。
+- `Policy`：继承 `omnirl.algorithms.base` 中的 `BasePolicy`，提供确定性 `choose_action(observations)` 和探索性 `sample_action(observations)` 方法。两者均接收按字段组织的批量观测字典，各观测和动作字段必须保留首维 batch 维度，即使 batch 大小为 1。
 - `Memory`：`omnirl.buffers` 中的一种 Buffer，或符合相同接口的新 Ray Actor。
 - 如果算法需要新的网络架构，请在 `omnirl.networks` 下定义网络。
-- 一份 Agent YAML 配置，其中 `agent.module` 指向 `omnirl.algorithms.on_policy.<name>` 或 `omnirl.algorithms.off_policy.<name>`，`modules` 部分提供各组件的构造参数。
+- 一份 Agent YAML 配置，其中 `agent.module` 指向 `omnirl.algorithms.on_policy.<name>` 或 `omnirl.algorithms.off_policy.<name>`，`agent.learner`、`agent.memory`、`agent.policy` 和 `agent.network` 提供各组件的构造参数。
 
 无需修改环境模块和分布式运行时。将新算法加入上表前，请添加模块接口测试和学习器更新测试。
 
@@ -183,17 +183,16 @@ __all__ = ["Learner", "Memory", "Policy"]
 在 `omnirl/envs/<name>/` 下创建环境包，并导出统一接口：
 
 ```python
-from .backend import EnvAdapter, EnvProvider
+from .adapter import EnvAdapter
 from .collection import CollectionLoop
 from .evaluation import EvaluationLoop
 
-__all__ = ["EnvAdapter", "EnvProvider", "CollectionLoop", "EvaluationLoop"]
+__all__ = ["EnvAdapter", "CollectionLoop", "EvaluationLoop"]
 ```
 
 环境模块需要提供：
 
-- `EnvAdapter`：继承 `omnirl.envs.base` 中的 `BaseEnv`，封装具体环境。`reset()` 重置环境，`step()` 执行动作，`render()` 渲染画面，`close()` 关闭环境。
-- `EnvProvider`：继承 `BaseEnvProvider`，`build(env_config, role=None)` 根据配置创建环境，`get_spec(env_config)` 返回观测维度、动作范围等信息。
+- `EnvAdapter`：继承 `omnirl.envs.base` 中的 `BaseEnvAdapter`，封装具体环境。`get_spec(env_builder)` 返回观测规格 `obs_spec` 和动作规格 `action_spec`，`reset()` 重置环境，`step()` 执行动作，`close()` 关闭环境。
 - `CollectionLoop`：继承 `BaseCollectionLoop`，构造函数接收 `env_builder`、`seed`、`num_envs` 和 `vector_mode` 四个关键字参数。通过 `run(policy, num_steps)` 在每个环境中采样指定步数，并返回训练数据。
 - `EvaluationLoop`：继承 `BaseEvaluationLoop`，构造函数接收 `env_builder`、`seed` 和 `num_envs` 三个关键字参数。通过 `run(policy, num_episodes_per_env)` 在每个环境中完成指定回合数的评估，通过 `aggregate(eval_infos)` 汇总各评估进程的结果。`default_metrics` 保存各项评估指标的初始值。
 
@@ -202,21 +201,23 @@ __all__ = ["EnvAdapter", "EnvProvider", "CollectionLoop", "EvaluationLoop"]
 ```yaml
 env:
   module: omnirl.envs.gymnasium
-  id: CartPole-v1
-  render_mode: null
+
+  backend:
+    id: CartPole-v1
+    render_mode: null
 ```
 
-`module` 用于选择环境模块；`env` 中的其余配置会原样传递给该模块。
+`module` 用于选择环境模块，`backend` 提供环境构造参数，可选的 `collection` 和 `evaluation` 分别提供采集和评估参数。
 
 算法和运行时 Actor 只依赖这组统一接口，无需导入具体的环境模块，也无需包含环境模块专用配置。
 
 ## 注意事项
 
-- `learner.learner_device` 支持 `cpu`和 `gpu`。多个 CPU learner 使用 Gloo DDP；每个 GPU learner 需要一张 GPU。
-- 在 `sampler` 中，通过 `num_sampler_gpus` 和 `num_samplers_per_gpu` 设置 GPU 数量及每卡进程数。
-- 在 `evaluator` 中，通过 `num_evaluator_gpus` 和 `num_evaluators_per_gpu` 设置 GPU 数量及每卡进程数。
+- `runtime.learner.learner_device` 支持 `cpu` 和 `gpu`。多个 CPU learner 使用 Gloo DDP。每个 GPU learner 需要一张 GPU。
+- 在 `runtime.sampler` 中，通过 `num_sampler_gpus` 和 `num_samplers_per_gpu` 设置 GPU 数量及每卡进程数。
+- 在 `runtime.evaluator` 中，通过 `num_evaluator_gpus` 和 `num_evaluators_per_gpu` 设置 GPU 数量及每卡进程数。
 - sampler/evaluator 的 GPU 数量默认为零；超出配置容量的进程使用 CPU，GPU 数量为零时全部使用 CPU。
-- 根据可用硬件调整 `sampler.num_samplers`、`evaluator.num_evaluators` 和 `learner.num_learners`。
+- 根据可用硬件调整 `runtime.sampler.num_samplers`、`runtime.evaluator.num_evaluators` 和 `runtime.learner.num_learners`。
 - 使用 `python -m unittest discover -s tests -v` 运行测试套件。
 - OmniRL 面向强化学习研究。基于多个随机种子的算法验证和扩展性结果仅代表当前实验条件，不构成生产级保证。
 

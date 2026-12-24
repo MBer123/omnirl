@@ -131,11 +131,11 @@ Join each worker, then run the `omnirl` command from the head node:
 ray start --address=<head-ip>:6379
 ```
 
-When `runner.load_checkpoint` is `true`, restarting the same training command resumes from `checkpoint.ckpt` in `runner.ckpt_dir`.
+When `runtime.runner.load_checkpoint` is `true`, restarting the same training command resumes from `checkpoint.ckpt` in `runtime.runner.ckpt_dir`.
 
 ### Outputs
 
-Each run writes the following artifacts to `runner.ckpt_dir`:
+Each training run writes the following artifacts to `runtime.runner.ckpt_dir`:
 
 - `checkpoint.ckpt`: complete learner and optimizer state for resuming training.
 - `agent_<version>.pth`: exported policy weights.
@@ -144,17 +144,17 @@ Each run writes the following artifacts to `runner.ckpt_dir`:
 
 ## Evaluation
 
-Set `runner.ckpt_dir` and `runner.eval_model` in the matching `test.yaml`, then run:
+Set `runtime.runner.ckpt_dir` and `runtime.runner.eval_model` in the matching `test.yaml`, then run:
 
 ```bash
 omnirl --mode test --runner-config examples/gymnasium/classic_control/cartpole/test.yaml --agent-config examples/gymnasium/classic_control/cartpole/ppo.yaml
 ```
 
-The example loads `agent_391.pth`. If you change the training update target, update `runner.eval_model` accordingly.
+The example loads `agent_391.pth`. If you change the training update target, update `runtime.runner.eval_model` accordingly.
 
-The selected environment backend defines the evaluation metrics. The total number of evaluated episodes is `evaluator.num_evaluators * evaluator.num_envs_per_evaluator * evaluator.num_episodes_per_env`.
+The selected environment backend defines the evaluation metrics. The total number of evaluated episodes is `runtime.evaluator.num_evaluators * runtime.evaluator.num_envs_per_evaluator * runtime.evaluator.num_episodes_per_env`.
 
-When a backend supports interactive rendering, set `env.render_mode` to `human` and both `evaluator.num_evaluators` and `evaluator.num_envs_per_evaluator` to `1` in the test configuration.
+When a backend supports interactive rendering, set `env.backend.render_mode` to `human` and both `runtime.evaluator.num_evaluators` and `runtime.evaluator.num_envs_per_evaluator` to `1` in the test configuration.
 
 ## Adding an Algorithm
 
@@ -171,10 +171,10 @@ __all__ = ["Learner", "Memory", "Policy"]
 The implementation should provide:
 
 - `Learner`: a class inheriting `BaseLearner` from `omnirl.algorithms.base`, wrapped as a Ray actor, that implements learning, checkpointing, and versioned weight access. Existing learners can be used as interface examples.
-- `Policy`: a class inheriting `BasePolicy` from `omnirl.algorithms.base`, with deterministic `choose_action(observations)` and exploratory `sample_action(observations)` for batches of observations. Both methods must retain the leading batch dimension in inputs and outputs, including when the batch size is 1.
+- `Policy`: a class inheriting `BasePolicy` from `omnirl.algorithms.base`, with deterministic `choose_action(observations)` and exploratory `sample_action(observations)`. Both methods accept a dictionary of batched observations keyed by field name. Each observation and action field must retain the leading batch dimension, even when the batch size is 1.
 - `Memory`: one of the buffers in `omnirl.buffers`, or a compatible new Ray actor.
 - Network definitions under `omnirl.networks` when the algorithm needs a new architecture.
-- An agent YAML whose `agent.module` points to `omnirl.algorithms.on_policy.<name>` or `omnirl.algorithms.off_policy.<name>` and whose `modules` section supplies the constructor parameters.
+- An agent YAML whose `agent.module` points to `omnirl.algorithms.on_policy.<name>` or `omnirl.algorithms.off_policy.<name>` and whose `agent.learner`, `agent.memory`, `agent.policy`, and `agent.network` sections supply the constructor parameters.
 
 The environment backend and distributed runtime do not need to be changed. Add module-interface and learner-update tests before adding the algorithm to the table above.
 
@@ -183,17 +183,16 @@ The environment backend and distributed runtime do not need to be changed. Add m
 Create a package under `omnirl/envs/<name>/` that exports the shared runtime interface:
 
 ```python
-from .backend import EnvAdapter, EnvProvider
+from .adapter import EnvAdapter
 from .collection import CollectionLoop
 from .evaluation import EvaluationLoop
 
-__all__ = ["EnvAdapter", "EnvProvider", "CollectionLoop", "EvaluationLoop"]
+__all__ = ["EnvAdapter", "CollectionLoop", "EvaluationLoop"]
 ```
 
 The environment backend should provide:
 
-- `EnvAdapter`: inherits `BaseEnv` from `omnirl.envs.base` to wrap an environment. `reset()` resets the environment, `step()` executes an action, `render()` renders the environment, and `close()` releases resources.
-- `EnvProvider`: inherits `BaseEnvProvider`. `build(env_config, role=None)` creates an environment from configuration; `get_spec(env_config)` provides observation dimensions, action bounds, and related details.
+- `EnvAdapter`: inherits `BaseEnvAdapter` from `omnirl.envs.base` to wrap an environment. `get_spec(env_builder)` returns the observation and action specifications as `obs_spec` and `action_spec`. `reset()` resets the environment, `step()` executes an action, and `close()` releases resources.
 - `CollectionLoop`: inherits `BaseCollectionLoop`. Its constructor accepts the four keyword arguments `env_builder`, `seed`, `num_envs`, and `vector_mode`. `run(policy, num_steps)` collects the requested steps per environment and returns training data.
 - `EvaluationLoop`: inherits `BaseEvaluationLoop`. Its constructor accepts the three keyword arguments `env_builder`, `seed`, and `num_envs`. `run(policy, num_episodes_per_env)` evaluates the requested number of episodes in each environment. `aggregate(eval_infos)` combines evaluator results. The `default_metrics` class attribute stores initial metric values.
 
@@ -202,21 +201,23 @@ Set the backend module in a runner configuration:
 ```yaml
 env:
   module: omnirl.envs.gymnasium
-  id: CartPole-v1
-  render_mode: null
+
+  backend:
+    id: CartPole-v1
+    render_mode: null
 ```
 
-`module` selects the backend; the remaining `env` mapping is passed through unchanged.
+`module` selects the environment module, and `backend` supplies the environment constructor parameters. The optional `collection` and `evaluation` sections supply parameters for the respective loops.
 
 Algorithms and runtime actors communicate only through this interface, so neither needs backend-specific imports or configuration fields.
 
 ## Notes
 
-- `learner.learner_device` supports `cpu` and `gpu`. Multiple CPU learners use Gloo DDP; each GPU learner requires one GPU.
-- Under `sampler`, set `num_sampler_gpus` and `num_samplers_per_gpu` to configure the GPU count and processes per GPU.
-- Under `evaluator`, set `num_evaluator_gpus` and `num_evaluators_per_gpu` to configure the GPU count and processes per GPU.
+- `runtime.learner.learner_device` supports `cpu` and `gpu`. Multiple CPU learners use Gloo DDP. Each GPU learner requires one GPU.
+- Under `runtime.sampler`, set `num_sampler_gpus` and `num_samplers_per_gpu` to configure the GPU count and processes per GPU.
+- Under `runtime.evaluator`, set `num_evaluator_gpus` and `num_evaluators_per_gpu` to configure the GPU count and processes per GPU.
 - Sampler/evaluator GPU counts default to zero. Processes beyond the configured capacity use CPU; with zero GPUs, all processes use CPU.
-- Size `sampler.num_samplers`, `evaluator.num_evaluators`, and `learner.num_learners` for the available hardware.
+- Size `runtime.sampler.num_samplers`, `runtime.evaluator.num_evaluators`, and `runtime.learner.num_learners` for the available hardware.
 - Run the test suite with `python -m unittest discover -s tests -v`.
 - OmniRL is a research framework. Multi-seed algorithm validation and scaling results reflect the current experimental conditions and do not constitute production guarantees.
 
