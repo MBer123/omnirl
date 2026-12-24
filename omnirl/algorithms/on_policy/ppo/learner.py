@@ -14,10 +14,9 @@ class Learner(StochasticLearner):
     PPO learner agent.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         network_kwargs: Keyword arguments used to build the networks.
-        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         lambda_: GAE lambda used for generalized advantage estimation.
@@ -28,7 +27,7 @@ class Learner(StochasticLearner):
         epsilon_clip: Clipping range used in the PPO surrogate objective.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
-        max_grad_norm: Maximum gradient norm used for gradient clipping.
+        max_grad_norm: Maximum gradient norm used for clipping.
         target_kl: KL threshold for early stopping, or None to disable.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -40,10 +39,9 @@ class Learner(StochasticLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         lambda_: float = 0.95,
@@ -64,9 +62,8 @@ class Learner(StochasticLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            is_continuous=is_continuous,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
             gamma=gamma,
@@ -92,28 +89,17 @@ class Learner(StochasticLearner):
 
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
-        states_tensor = torch.tensor(batch["states"], device=self.device)
-        actions_tensor = torch.tensor(batch["actions"], device=self.device)
-        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
-        next_states_tensor = torch.tensor(batch["next_states"], device=self.device)
-        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
-        dones_tensor = torch.tensor(batch["dones"], device=self.device)
+        tensors = self._prepare_batch(batch)
+        observations, actions, rewards_tensor, terminals_tensor, dones_tensor = tensors
+        states, flat_states, flat_next_states = observations
         log_probs_tensor = torch.tensor(batch["log_probs"], device=self.device)
 
-        states_tensor = states_tensor.float()
-        next_states_tensor = next_states_tensor.float()
-        terminals_tensor = terminals_tensor.float()
-        dones_tensor = dones_tensor.float()
-
         B, T = rewards_tensor.shape
-        batch_shape = (B, T) if self.actor.recurrent else (B * T, 1)
+        batch_shape = (B, T) if self.actor.recurrent else (B * T,)
         loss_scales = self._loss_scales(batch_shape[0], self.num_minibatches)
 
         # Compute GAE
         with torch.no_grad():
-            flat_states = states_tensor.view(B * T, *states_tensor.shape[2:])
-            flat_next_states = next_states_tensor.view(B * T, *states_tensor.shape[2:])
-
             state_values = self.critic(flat_states).squeeze(-1)
             next_state_values = self.critic(flat_next_states).squeeze(-1)
 
@@ -126,10 +112,10 @@ class Learner(StochasticLearner):
 
             advantages = torch.zeros_like(rewards_tensor, device=self.device)
             gae = torch.zeros(B, device=self.device)
+            discounts = self.gamma * self.lambda_ * (1.0 - dones_tensor)
 
             for t in reversed(range(T)):
-                gamma_lambda = self.gamma * self.lambda_ * (1.0 - dones_tensor[:, t])
-                gae = deltas[:, t] + gamma_lambda * gae
+                gae = deltas[:, t] + discounts[:, t] * gae
                 advantages[:, t] = gae
 
             returns = advantages + state_values
@@ -166,11 +152,10 @@ class Learner(StochasticLearner):
 
             explained_var = (1 - advantage_var / (return_var + 1e-8)).item()
 
-        states_tensor = flat_states.unflatten(0, batch_shape)
-        if self.is_continuous:
-            actions_tensor = actions_tensor.reshape(*batch_shape, -1)
-        else:
-            actions_tensor = actions_tensor.reshape(batch_shape)
+        if not self.actor.recurrent:
+            states = flat_states
+            for name, values in actions.items():
+                actions[name] = values.flatten(0, 1)
         log_probs_tensor = log_probs_tensor.reshape(batch_shape)
         advantages = advantages.reshape(batch_shape)
         returns = returns.reshape(batch_shape)
@@ -195,18 +180,24 @@ class Learner(StochasticLearner):
             minibatch_indices = torch.tensor_split(indices, len(loss_scales))
 
             for mb_idx, loss_scale in zip(minibatch_indices, loss_scales):
-                mb_states = states_tensor[mb_idx]
-                mb_actions = actions_tensor[mb_idx].flatten(0, 1)
+                mb_states = {name: values[mb_idx] for name, values in states.items()}
+                mb_actions = {name: values[mb_idx] for name, values in actions.items()}
                 mb_old_log_probs = log_probs_tensor[mb_idx].flatten()
                 mb_advantages = advantages[mb_idx].flatten()
                 mb_returns = returns[mb_idx].flatten()
-                mb_dones = dones_tensor[mb_idx] if self.actor.recurrent else None
-                mb_initial_states = None
-                if initial_states is not None:
-                    mb_initial_states = tuple(state[mb_idx] for state in initial_states)
 
-                output = self._actor_outputs(mb_states, mb_dones, mb_initial_states)
-                new_state_values = self.train_critic(mb_states.flatten(0, 1)).view(-1)
+                if self.actor.recurrent:
+                    mb_dones = dones_tensor[mb_idx]
+                    mb_initial = None
+                    if initial_states is not None:
+                        mb_initial = tree_map(lambda s: s[mb_idx], initial_states)
+                    output = self._actor_outputs(mb_states, mb_dones, mb_initial)
+                    for fields in (mb_states, mb_actions):
+                        for name, values in fields.items():
+                            fields[name] = values.flatten(0, 1)
+                else:
+                    output = self.train_actor(mb_states)
+                new_state_values = self.train_critic(mb_states).view(-1)
 
                 results = self._evaluate_action(output, mb_actions)
                 new_log_probs = results["log_probs"]

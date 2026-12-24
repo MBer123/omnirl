@@ -12,10 +12,9 @@ class Learner(StochasticLearner):
     IMPALA learner agent.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         network_kwargs: Keyword arguments used to build the networks.
-        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         ent_coef: Entropy regularization coefficient used to encourage exploration.
@@ -24,7 +23,7 @@ class Learner(StochasticLearner):
         c_bar: Clipping threshold for trace coefficients in V-trace.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
-        max_grad_norm: Maximum gradient norm used for gradient clipping.
+        max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
         rank: Distributed learner rank.
@@ -35,10 +34,9 @@ class Learner(StochasticLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         ent_coef: float = 0.02,
@@ -56,9 +54,8 @@ class Learner(StochasticLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            is_continuous=is_continuous,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
             gamma=gamma,
@@ -81,31 +78,19 @@ class Learner(StochasticLearner):
 
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
-        states_tensor = torch.tensor(batch["states"], device=self.device)
-        actions_tensor = torch.tensor(batch["actions"], device=self.device)
-        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
-        next_states_tensor = torch.tensor(batch["next_states"], device=self.device)
-        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
-        dones_tensor = torch.tensor(batch["dones"], device=self.device)
+        tensors = self._prepare_batch(batch)
+        observations, actions, rewards_tensor, terminals_tensor, dones_tensor = tensors
+        states, flat_states, flat_next_states = observations
+        flat_actions = {}
+        for name, action in actions.items():
+            flat_actions[name] = action.flatten(0, 1)
         log_probs_tensor = torch.tensor(batch["log_probs"], device=self.device)
-
-        states_tensor = states_tensor.float()
-        next_states_tensor = next_states_tensor.float()
-        terminals_tensor = terminals_tensor.float()
-        dones_tensor = dones_tensor.float()
 
         B, T = rewards_tensor.shape
         loss_scale = self._loss_scales(B * T)[0]
 
-        flat_states = states_tensor.view(B * T, *states_tensor.shape[2:])
-        flat_next_states = next_states_tensor.view(B * T, *next_states_tensor.shape[2:])
-        if self.is_continuous:
-            flat_actions = actions_tensor.view(B * T, -1)
-        else:
-            flat_actions = actions_tensor.reshape(B * T)
-
         initial_states = batch.get("initial_hidden_states")
-        output = self._actor_outputs(states_tensor, dones_tensor, initial_states)
+        output = self._actor_outputs(states, dones_tensor, initial_states)
         results = self._evaluate_action(output, flat_actions)
         new_log_probs = results["log_probs"].view(B, T)
         dist_entropy = results["dist_entropy"].view(B, T)
@@ -130,10 +115,10 @@ class Learner(StochasticLearner):
 
             vs = torch.zeros_like(rewards_tensor, device=self.device)
             acc = torch.zeros(B, device=self.device)
+            discounts = self.gamma * clipped_cs * (1.0 - dones_tensor)
 
             for t in reversed(range(T)):
-                discount = self.gamma * clipped_cs[:, t] * (1.0 - dones_tensor[:, t])
-                acc = deltas[:, t] + discount * acc
+                acc = deltas[:, t] + discounts[:, t] * acc
                 vs[:, t] = state_values_detached[:, t] + acc
 
             next_vs = torch.zeros_like(vs, device=self.device)
@@ -154,8 +139,9 @@ class Learner(StochasticLearner):
 
         loss = actor_loss + self.vf_coef * critic_loss - self.ent_coef * entropy_loss
 
-        value_error_var = torch.var(vs - state_values.detach())
-        return_var = torch.var(vs)
+        unbiased = vs.numel() > 1
+        value_error_var = torch.var(vs - state_values.detach(), unbiased=unbiased)
+        return_var = torch.var(vs, unbiased=unbiased)
         explained_var = 1 - value_error_var / (return_var + 1e-8)
         rho_mean = clipped_rhos.mean()
 
