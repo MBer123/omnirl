@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import DeterministicLearner
+from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -13,10 +14,9 @@ class Learner(DeterministicLearner):
     TD3 learner agent.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for continuous action fields.
         network_kwargs: Keyword arguments used to build the networks.
-        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         tau: Soft update coefficient for target networks.
@@ -35,10 +35,9 @@ class Learner(DeterministicLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         tau: float = 0.005,
@@ -55,8 +54,8 @@ class Learner(DeterministicLearner):
         master_port: int = 29500,
     ):
         super().__init__(
-            state_dim=state_dim,
-            action_dim=action_dim,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             network_kwargs=network_kwargs,
             ckpt_dir=ckpt_dir,
             gamma=gamma,
@@ -79,14 +78,8 @@ class Learner(DeterministicLearner):
 
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
-        states_tensor = torch.tensor(batch["states"], device=self.device)
-        actions_tensor = torch.tensor(batch["actions"], device=self.device)
-        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
-        next_states_tensor = torch.tensor(batch["next_states"], device=self.device)
-        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
-
-        states_tensor = states_tensor.float()
-        next_states_tensor = next_states_tensor.float()
+        tensors = self._prepare_batch(batch)
+        states, actions, rewards_tensor, next_states, terminals_tensor = tensors
 
         batch_size = rewards_tensor.numel()
         loss_scale = self._loss_scales(batch_size)[0]
@@ -95,37 +88,40 @@ class Learner(DeterministicLearner):
         if self.actor.recurrent:
             dones = torch.tensor(batch["dones"], device=self.device)
             new_actions, next_actions = self._sequence_actions(
-                states=states_tensor,
-                next_states=next_states_tensor,
+                states=states,
+                next_states=next_states,
                 dones=dones,
                 initial_states=batch["initial_hidden_states"],
                 train=update_actor,
             )
-            states_tensor = states_tensor.flatten(0, 1)
-            next_states_tensor = next_states_tensor.flatten(0, 1)
-            actions_tensor = actions_tensor.flatten(0, 1)
+            states = tree_map(lambda x: x.flatten(0, 1), states)
+            next_states = tree_map(lambda x: x.flatten(0, 1), next_states)
+            actions = tree_map(lambda x: x.flatten(0, 1), actions)
             rewards_tensor = rewards_tensor.flatten()
             terminals_tensor = terminals_tensor.flatten()
         else:
-            new_actions = self.train_actor(states_tensor) if update_actor else None
+            new_actions = self.train_actor(states) if update_actor else None
             with torch.no_grad():
-                next_actions = self.target_actor(next_states_tensor)
+                next_actions = self.target_actor(next_states)
 
         with torch.no_grad():
             # Compute target values using the target network
-            action_noise = torch.randn_like(next_actions) * self.policy_noise
-            action_noise = torch.clamp(action_noise, -self.noise_clip, self.noise_clip)
-            next_actions = torch.clamp(next_actions + action_noise, -1, 1)
+            if self.policy_noise:
+                noise_clip = self.noise_clip
+                for name, value in next_actions.items():
+                    action_noise = torch.randn_like(value) * self.policy_noise
+                    action_noise = torch.clamp(action_noise, -noise_clip, noise_clip)
+                    next_actions[name] = torch.clamp(value + action_noise, -1, 1)
 
-            next_q1 = self.target_critic_1(next_states_tensor, next_actions).view(-1)
-            next_q2 = self.target_critic_2(next_states_tensor, next_actions).view(-1)
+            next_q1 = self.target_critic_1(next_states, action=next_actions).view(-1)
+            next_q2 = self.target_critic_2(next_states, action=next_actions).view(-1)
             next_q1[terminals_tensor] = 0.0
             next_q2[terminals_tensor] = 0.0
             target = rewards_tensor + self.gamma * torch.min(next_q1, next_q2)
 
         # Q(s, a) predicted by online network
-        q1 = self.train_critic_1(states_tensor, actions_tensor).view(-1)
-        q2 = self.train_critic_2(states_tensor, actions_tensor).view(-1)
+        q1 = self.train_critic_1(states, action=actions).view(-1)
+        q2 = self.train_critic_2(states, action=actions).view(-1)
 
         # Update critic network
         critic_1_loss = F.mse_loss(q1, target)
@@ -155,7 +151,7 @@ class Learner(DeterministicLearner):
             p.requires_grad_(False)
 
         # Update actor network
-        actor_loss = -torch.mean(self.critic_1(states_tensor, new_actions))
+        actor_loss = -torch.mean(self.critic_1(states, action=new_actions))
         self.actor_optimizer.zero_grad()
         actor_loss.backward(gradient=loss_scale)
         self.actor_optimizer.step()
