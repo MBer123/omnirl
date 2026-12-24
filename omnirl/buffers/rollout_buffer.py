@@ -10,10 +10,8 @@ class RolloutBuffer(BaseBuffer):
     Rollout buffer for experience store.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        state_dtype: Data type of the environment state space.
-        action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Shape and data type of each named action field.
         batch_size: Transitions per update, rounded down to complete chunks.
         collection_fragment_length: Number of steps collected per environment.
         track_version: Whether to reject stale rollouts and track learner versions.
@@ -21,10 +19,8 @@ class RolloutBuffer(BaseBuffer):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        state_dtype: np.dtype | type,
-        action_dim: int,
-        is_continuous: bool = False,
+        obs_spec: dict,
+        action_spec: dict,
         batch_size: int = 2048,
         collection_fragment_length: int = 1,
         track_version: bool = True,
@@ -39,16 +35,20 @@ class RolloutBuffer(BaseBuffer):
         self.is_ready = False
         self.version = -1
 
-        state_dim = (state_dim,) if isinstance(state_dim, int) else tuple(state_dim)
         chunk_shape = (self.max_chunks, self.unroll_length)
+        self.state_memory = {}
+        self.next_state_memory = {}
+        for name, spec in obs_spec.items():
+            shape = (*chunk_shape, *spec["shape"])
+            self.state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
+            self.next_state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
 
-        self.state_memory = np.zeros((*chunk_shape, *state_dim), dtype=state_dtype)
-        if is_continuous:
-            self.action_memory = np.zeros((*chunk_shape, action_dim), dtype=np.float32)
-        else:
-            self.action_memory = np.zeros(chunk_shape, dtype=np.int64)
+        self.action_memory = {}
+        for name, spec in action_spec.items():
+            shape = (*chunk_shape, *spec["shape"])
+            self.action_memory[name] = np.zeros(shape, dtype=spec["dtype"])
+
         self.reward_memory = np.zeros(chunk_shape, dtype=np.float32)
-        self.next_state_memory = np.zeros((*chunk_shape, *state_dim), dtype=state_dtype)
         self.terminal_memory = np.zeros(chunk_shape, dtype=np.bool_)
         self.done_memory = np.zeros(chunk_shape, dtype=np.bool_)
         self.extra_data_memory = {}
@@ -70,10 +70,17 @@ class RolloutBuffer(BaseBuffer):
         start = self.available_chunks
         end = start + size
 
-        self.state_memory[start:end] = rollout["states"][:size]
-        self.action_memory[start:end] = rollout["action"][:size]
+        states = rollout["states"]
+        next_states = rollout["next_states"]
+        for name in self.state_memory:
+            self.state_memory[name][start:end] = states[name][:size]
+            self.next_state_memory[name][start:end] = next_states[name][:size]
+
+        actions = rollout["action"]
+        for name in self.action_memory:
+            self.action_memory[name][start:end] = actions[name][:size]
+
         self.reward_memory[start:end] = rollout["rewards"][:size]
-        self.next_state_memory[start:end] = rollout["next_states"][:size]
         self.terminal_memory[start:end] = rollout["terminals"][:size]
         self.done_memory[start:end] = rollout["dones"][:size]
 
@@ -106,15 +113,25 @@ class RolloutBuffer(BaseBuffer):
         start = rank * chunk_per_worker
         end = self.max_chunks if rank == world_size - 1 else start + chunk_per_worker
 
+        states = {}
+        next_states = {}
+        for name in self.state_memory:
+            states[name] = self.state_memory[name][start:end]
+            next_states[name] = self.next_state_memory[name][start:end]
+
+        actions = {}
+        for name in self.action_memory:
+            actions[name] = self.action_memory[name][start:end]
+
         extra_data = {}
         for name, memory in self.extra_data_memory.items():
             extra_data[name] = tree_map(lambda array: array[start:end], memory)
 
         batch = {
-            "states": self.state_memory[start:end],
-            "actions": self.action_memory[start:end],
+            "states": states,
+            "actions": actions,
             "rewards": self.reward_memory[start:end],
-            "next_states": self.next_state_memory[start:end],
+            "next_states": next_states,
             "terminals": self.terminal_memory[start:end],
             "dones": self.done_memory[start:end],
             **extra_data,

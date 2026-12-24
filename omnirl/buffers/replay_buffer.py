@@ -10,10 +10,8 @@ class ReplayBuffer(BaseBuffer):
     Replay buffer for experience replay.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        state_dtype: Data type of the environment state space.
-        action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Shape and data type of each named action field.
         batch_size: Mini-batch size sampled from the buffer.
         warmup_size: Minimum number of transitions required before training.
         max_size: Maximum number of replay transitions stored in the buffer.
@@ -23,10 +21,8 @@ class ReplayBuffer(BaseBuffer):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        state_dtype: np.dtype | type,
-        action_dim: int,
-        is_continuous: bool = False,
+        obs_spec: dict,
+        action_spec: dict,
         batch_size: int = 64,
         warmup_size: int = 0,
         max_size: int = 1000000,
@@ -45,15 +41,19 @@ class ReplayBuffer(BaseBuffer):
         self.replayed_size = 0
         self.last_rollout_size = 0
 
-        state_dim = (state_dim,) if isinstance(state_dim, int) else tuple(state_dim)
+        self.state_memory = {}
+        self.next_state_memory = {}
+        for name, spec in obs_spec.items():
+            shape = (max_size, *spec["shape"])
+            self.state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
+            self.next_state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
 
-        self.state_memory = np.zeros((max_size, *state_dim), dtype=state_dtype)
-        if is_continuous:
-            self.action_memory = np.zeros((max_size, action_dim), dtype=np.float32)
-        else:
-            self.action_memory = np.zeros(max_size, dtype=np.int64)
+        self.action_memory = {}
+        for name, spec in action_spec.items():
+            shape = (max_size, *spec["shape"])
+            self.action_memory[name] = np.zeros(shape, dtype=spec["dtype"])
+
         self.reward_memory = np.zeros(max_size, dtype=np.float32)
-        self.next_state_memory = np.zeros((max_size, *state_dim), dtype=state_dtype)
         self.terminal_memory = np.zeros(max_size, dtype=np.bool_)
         self.extra_data_memory = {}
         self.fragment_memory = {}
@@ -103,30 +103,40 @@ class ReplayBuffer(BaseBuffer):
                 memory = np.empty((self.max_size, *v.shape[2:]), dtype=v.dtype)
                 self.extra_data_memory[n] = memory
 
-        state_shape = self.state_memory.shape[1:]
-        action_shape = self.action_memory.shape[1:]
-        states = rollout["states"].reshape(count, *state_shape)[offset:]
-        actions = rollout["action"].reshape(count, *action_shape)[offset:]
+        for name, memory in self.state_memory.items():
+            next_memory = self.next_state_memory[name]
+            shape = (count, *memory.shape[1:])
+            states = rollout["states"][name].reshape(shape)[offset:]
+            next_states = rollout["next_states"][name].reshape(shape)[offset:]
+
+            memory[start:end] = states[:first_size]
+            next_memory[start:end] = next_states[:first_size]
+            if remaining_size:
+                memory[:remaining_size] = states[first_size:]
+                next_memory[:remaining_size] = next_states[first_size:]
+
+        for name, memory in self.action_memory.items():
+            shape = (count, *memory.shape[1:])
+            actions = rollout["action"][name].reshape(shape)[offset:]
+            memory[start:end] = actions[:first_size]
+            if remaining_size:
+                memory[:remaining_size] = actions[first_size:]
+
         rewards = rollout["rewards"].reshape(count)[offset:]
-        next_states = rollout["next_states"].reshape(count, *state_shape)[offset:]
         terminals = rollout["terminals"].reshape(count)[offset:]
 
-        self.state_memory[start:end] = states[:first_size]
-        self.action_memory[start:end] = actions[:first_size]
         self.reward_memory[start:end] = rewards[:first_size]
-        self.next_state_memory[start:end] = next_states[:first_size]
         self.terminal_memory[start:end] = terminals[:first_size]
 
-        self.state_memory[:remaining_size] = states[first_size:]
-        self.action_memory[:remaining_size] = actions[first_size:]
-        self.reward_memory[:remaining_size] = rewards[first_size:]
-        self.next_state_memory[:remaining_size] = next_states[first_size:]
-        self.terminal_memory[:remaining_size] = terminals[first_size:]
+        if remaining_size:
+            self.reward_memory[:remaining_size] = rewards[first_size:]
+            self.terminal_memory[:remaining_size] = terminals[first_size:]
         for name, values in extra_data.items():
             values = values.reshape(count, *values.shape[2:])[offset:]
             memory = self.extra_data_memory[name]
             memory[start:end] = values[:first_size]
-            memory[:remaining_size] = values[first_size:]
+            if remaining_size:
+                memory[:remaining_size] = values[first_size:]
 
         self.last_rollout_size = count
         self.collected_size += count
@@ -156,15 +166,25 @@ class ReplayBuffer(BaseBuffer):
             sample_info.update(fields)
             indices = indices[:, None] * steps + np.arange(steps)
 
+        states = {}
+        next_states = {}
+        for name in self.state_memory:
+            states[name] = self.state_memory[name][indices]
+            next_states[name] = self.next_state_memory[name][indices]
+
+        actions = {}
+        for name, memory in self.action_memory.items():
+            actions[name] = memory[indices]
+
         extra_data = {}
         for name, memory in self.extra_data_memory.items():
             extra_data[name] = memory[indices]
 
         batch = {
-            "states": self.state_memory[indices],
-            "actions": self.action_memory[indices],
+            "states": states,
+            "actions": actions,
             "rewards": self.reward_memory[indices],
-            "next_states": self.next_state_memory[indices],
+            "next_states": next_states,
             "terminals": self.terminal_memory[indices],
             **sample_info,
             **extra_data,
@@ -222,10 +242,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
     Prioritized replay buffer for experience replay.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        state_dtype: Data type of the environment state space.
-        action_dim: Dimension of the environment action space.
-        is_continuous: Whether the action space is continuous.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Shape and data type of each named action field.
         alpha: Priority exponent alpha=0 reduces to uniform replay.
         beta: Initial importance-sampling exponent.
         beta_anneal_steps: Number of learner updates used to anneal beta.
@@ -238,10 +256,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        state_dtype: np.dtype | type,
-        action_dim: int,
-        is_continuous: bool = False,
+        obs_spec: dict,
+        action_spec: dict,
         alpha: float = 0.6,
         beta: float = 0.4,
         beta_anneal_steps: int = 1000000,
@@ -252,10 +268,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         replay_ratio: float | None = None,
     ):
         super().__init__(
-            state_dim=state_dim,
-            state_dtype=state_dtype,
-            action_dim=action_dim,
-            is_continuous=is_continuous,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             batch_size=batch_size,
             warmup_size=warmup_size,
             max_size=max_size,
