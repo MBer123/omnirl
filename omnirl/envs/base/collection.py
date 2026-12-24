@@ -46,6 +46,7 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
         seed: Base seed for environment resets. Each environment adds its index.
         num_envs: Number of environments sharing each policy inference batch.
         vector_mode: Run environments sequentially or in parallel.
+        options: Options passed to the environment on each reset.
     """
 
     def __init__(
@@ -54,13 +55,16 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
         seed: int | None = None,
         num_envs: int = 1,
         vector_mode: str = "sync",
+        options: dict | None = None,
     ):
         if vector_mode == "sync":
             self.vector_env = SyncVectorEnv(env_builder, num_envs)
         else:
             self.vector_env = AsyncVectorEnv(env_builder, num_envs)
 
-        self.observations, _ = self.vector_env.reset(seed=seed)
+        self.num_envs = num_envs
+        self.options = options
+        self.observations, _ = self.vector_env.reset(seed=seed, options=self.options)
         self.hidden_states = None
 
     @staticmethod
@@ -71,18 +75,31 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
 
     def run(self, policy, num_steps):
         """Return a rollout with leading [num_envs, num_steps] dimensions."""
-        fields = ("states", "action", "rewards", "next_states", "terminals", "dones")
-        rollouts = [{name: [] for name in fields} for _ in self.observations]
-        rollouts = [{**rollout, "extra_data": {}} for rollout in rollouts]
+        batch_shape = (self.num_envs, num_steps)
+        rollout = {
+            "states": {},
+            "action": {},
+            "next_states": {},
+            "terminals": np.empty(batch_shape, dtype=bool),
+            "dones": np.empty(batch_shape, dtype=bool),
+            "extra_data": {},
+        }
+        for name, values in self.observations.items():
+            shape = (*batch_shape, *values.shape[1:])
+            rollout["states"][name] = np.empty(shape, dtype=values.dtype)
+            rollout["next_states"][name] = np.empty(shape, dtype=values.dtype)
 
+        reward_steps = []
         initial_states = None
         for step in range(num_steps):
             observations = self.observations
             states = self.hidden_states
             if step == 0 and states is not None:
                 initial_states = tree_map(self._snapshot_hidden_state, states)
-            kwargs = {} if states is None else {"hidden_states": states}
-            decision = policy.sample_action(observations, **kwargs)
+            if states is None:
+                decision = policy.sample_action(observations)
+            else:
+                decision = policy.sample_action(observations, hidden_states=states)
 
             states = decision.get("hidden_states")
             if step == 0 and states is not None and initial_states is None:
@@ -94,40 +111,31 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
             self.observations, rewards, terminated, truncated, _ = result
             dones = terminated | truncated
 
-            done_envs = []
-            for i, rollout in enumerate(rollouts):
-                next_state = self.observations[i]
-                if dones[i]:
-                    done_envs.append(i)
-                    next_state = np.array(next_state, copy=True)
+            for name, values in observations.items():
+                rollout["states"][name][:, step] = values
+                rollout["next_states"][name][:, step] = self.observations[name]
 
-                rollout["states"].append(observations[i])
-                rollout["action"].append(np.array(decision["action"][i], copy=True))
-                rollout["rewards"].append(rewards[i])
-                rollout["next_states"].append(next_state)
-                rollout["terminals"].append(terminated[i])
-                rollout["dones"].append(dones[i])
-                for name, values in decision["extra_data"].items():
-                    value = np.array(values[i], copy=True)
-                    rollout["extra_data"].setdefault(name, []).append(value)
+            for field in ("action", "extra_data"):
+                for name, values in decision[field].items():
+                    if step == 0:
+                        shape = (*batch_shape, *values.shape[1:])
+                        rollout[field][name] = np.empty(shape, dtype=values.dtype)
+                    rollout[field][name][:, step] = values
 
+            reward_steps.append(rewards)
+            rollout["terminals"][:, step] = terminated
+            rollout["dones"][:, step] = dones
+
+            done_envs = dones.nonzero()[0].tolist()
             if done_envs:
-                reset_obs, _ = self.vector_env.reset(indices=done_envs)
-                self.observations[done_envs] = reset_obs
+                obs, _ = self.vector_env.reset(options=self.options, indices=done_envs)
+                for name, values in obs.items():
+                    self.observations[name][done_envs] = values
                 if states is not None:
                     states = policy.reset_hidden_states(states, rows=done_envs)
             self.hidden_states = states
 
-        rollout = {}
-        for name in fields:
-            values = [item[name] for item in rollouts]
-            rollout[name] = np.asarray(values)
-
-        extra_data = {}
-        for name in rollouts[0]["extra_data"]:
-            values = [item["extra_data"][name] for item in rollouts]
-            extra_data[name] = np.asarray(values)
-        rollout["extra_data"] = extra_data
+        rollout["rewards"] = np.stack(reward_steps, axis=1)
         if initial_states is not None:
             rollout["initial_hidden_states"] = initial_states
         return rollout

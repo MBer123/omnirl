@@ -45,17 +45,27 @@ class EvaluationLoop(BaseEvaluationLoop):
         states = None
         for i in active:
             observation, _ = self.envs[i].reset()
-            observations[i] = np.array(observation, copy=True)
+            observations[i] = {}
+            for name, value in observation.items():
+                observations[i][name] = np.array(value, copy=True)
 
         while active:
-            batch = np.stack([observations[i] for i in active])
-            kwargs = {} if states is None else {"hidden_states": states}
-            decision = policy.choose_action(batch, **kwargs)
+            active_obs = [observations[i] for i in active]
+            batch = {}
+            for name in active_obs[0]:
+                batch[name] = np.asarray([obs[name] for obs in active_obs])
 
+            if states is None:
+                decision = policy.choose_action(batch)
+            else:
+                decision = policy.choose_action(batch, hidden_states=states)
+
+            actions = decision["env_action"]
             states = decision.get("hidden_states")
             done_envs = []
-            for row, (i, action) in enumerate(zip(active, decision["env_action"])):
+            for row, i in enumerate(active):
                 env = self.envs[i]
+                action = {name: values[row] for name, values in actions.items()}
 
                 observation, reward, terminated, truncated, _ = env.step(action)
                 current_returns[i] += float(reward)
@@ -66,7 +76,9 @@ class EvaluationLoop(BaseEvaluationLoop):
                     if remaining[i]:
                         observation, _ = env.reset()
                         done_envs.append(row)
-                observations[i] = np.array(observation, copy=True)
+                observations[i] = {}
+                for name, value in observation.items():
+                    observations[i][name] = np.array(value, copy=True)
 
             if states is not None and done_envs:
                 states = policy.reset_hidden_states(states, rows=done_envs)
@@ -76,7 +88,7 @@ class EvaluationLoop(BaseEvaluationLoop):
                 states = tree_map(lambda state: state[:, rows], states)
             active = [active[row] for row in rows]
 
-        returns = np.asarray(episode_returns, dtype=np.float32)
+        returns = np.asarray(episode_returns, dtype=np.float64)
         return {
             "num_episodes": len(episode_returns),
             "metrics": {

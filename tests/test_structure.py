@@ -365,9 +365,9 @@ class StructureTest(unittest.TestCase):
                     mocks["ray"].get.return_value = 0
                     agent = Mock()
                     environment = Mock()
-                    environment.EnvProvider.get_spec.return_value = {
-                        "env_spec": {},
-                        "state_spec": {},
+                    env_adapter = environment.EnvAdapter
+                    env_adapter.get_spec.return_value = {
+                        "obs_spec": {},
                         "action_spec": {},
                     }
                     environment.EvaluationLoop.default_metrics = {}
@@ -394,9 +394,11 @@ class StructureTest(unittest.TestCase):
                     if device is None:
                         runner_kwargs.pop("learner_device")
                     runner = Runner(**runner_kwargs)
-                    provider = environment.EnvProvider
+                    env_adapter.get_spec.assert_called_once()
+                    env_builder = env_adapter.get_spec.call_args.args[0]
                     backend = runner_kwargs["env_config"]["backend"]
-                    provider.get_spec.assert_called_once_with(backend)
+                    env_builder()
+                    env_adapter.assert_called_once_with(**backend)
                     create_sampler = mocks["Sampler"].options.return_value.remote
                     collection_loop = environment.CollectionLoop
                     collection_loop.assert_not_called()
@@ -405,10 +407,7 @@ class StructureTest(unittest.TestCase):
                         kwargs = collection_loop.call_args.kwargs
                         self.assertTrue(kwargs["random_start"])
                         self.assertNotIn("num_levels", kwargs)
-                        kwargs["env_builder"]()
-                        provider.build.assert_called_with(
-                            backend_kwargs=backend, role="collection"
-                        )
+                        self.assertIs(kwargs["env_builder"], env_builder)
                     create_evaluator = mocks["Evaluator"].options.return_value.remote
                     evaluation_loop = environment.EvaluationLoop
                     evaluation_loop.assert_not_called()
@@ -421,10 +420,7 @@ class StructureTest(unittest.TestCase):
                         self.assertEqual(kwargs["seed"], seed)
                         self.assertEqual(kwargs["num_levels"], 10)
                         self.assertNotIn("random_start", kwargs)
-                        kwargs["env_builder"]()
-                        provider.build.assert_called_with(
-                            backend_kwargs=backend, role="evaluation"
-                        )
+                        self.assertIs(kwargs["env_builder"], env_builder)
                     bundle_specs, sampler_indices, evaluator_indices = expected
                     bundles = []
                     for cpus, gpus in bundle_specs:

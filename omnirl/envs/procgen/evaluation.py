@@ -4,6 +4,7 @@ from typing import Any
 import numpy as np
 
 from omnirl.envs.base import BaseEvaluationLoop
+from omnirl.utils import tree_map
 
 
 class EvaluationLoop(BaseEvaluationLoop):
@@ -64,6 +65,7 @@ class EvaluationLoop(BaseEvaluationLoop):
                 active = list(range(num_envs))
                 observations = [None] * num_envs
                 current_returns = [0.0] * num_envs
+                states = None
                 for i, (_, level) in enumerate(levels):
                     seed = self.seeds[i] if episode == 0 else None
                     options = {"start_level": level, "num_levels": 1}
@@ -73,19 +75,34 @@ class EvaluationLoop(BaseEvaluationLoop):
                         self.seeds[i] = None
 
                 while active:
-                    batch = np.stack([observations[i] for i in active])
-                    decision = policy.choose_action(batch)
+                    active_obs = [observations[i] for i in active]
+                    batch = {}
+                    for name in active_obs[0]:
+                        batch[name] = np.asarray([obs[name] for obs in active_obs])
 
-                    next_active = []
-                    for i, action in zip(active, decision["env_action"]):
+                    if states is None:
+                        decision = policy.choose_action(batch)
+                    else:
+                        decision = policy.choose_action(batch, hidden_states=states)
+
+                    actions = decision["env_action"]
+                    states = decision.get("hidden_states")
+
+                    rows = []
+                    for row, i in enumerate(active):
                         env = self.envs[i]
+                        action = {name: values[row] for name, values in actions.items()}
                         observation, reward, terminated, truncated, _ = env.step(action)
                         current_returns[i] += float(reward)
                         if terminated or truncated:
                             continue
                         observations[i] = observation
-                        next_active.append(i)
-                    active = next_active
+                        rows.append(row)
+
+                    if len(rows) < len(active):
+                        if states is not None and rows:
+                            states = tree_map(lambda state: state[:, rows], states)
+                        active = [active[row] for row in rows]
 
                 for i, (split, _) in enumerate(levels):
                     returns[split].append(current_returns[i])

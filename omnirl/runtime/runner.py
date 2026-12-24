@@ -27,23 +27,23 @@ class Runner:
         env_config: Configuration for environment modules.
         ckpt_dir: Directory path to save model checkpoints.
         eval_model: Checkpoint file name of the model used for evaluation.
-        log_name: Name of the training log file.
+        log_name: File name of the metrics CSV.
         load_checkpoint: Whether to resume training from an existing checkpoint.
         num_learners: Number of learner actors.
         num_samplers: Number of sampler actors.
         num_evaluators: Number of evaluator actors.
-        num_buffers: Buffers sharing configured batch, capacity, and warm-up sizes.
+        num_buffers: Number of buffer actors.
         num_envs_per_sampler: Number of environments sharing one inference batch.
         num_envs_per_evaluator: Number of environments sharing one inference batch.
-        collection_fragment_length: Steps collected per environment per transfer.
+        collection_fragment_length: Number of steps collected per environment.
         num_episodes_per_env: Number of episodes per environment during evaluation.
         max_updates: Maximum number of learner updates.
         prefetch_depth: Maximum number of learner updates kept in flight.
-        learner_device: Device selector used to run the learner.
+        learner_device: Device selector used to run learners.
         vector_mode: Run environments sequentially or in parallel.
-        num_sampler_gpus: Number of GPUs reserved for samplers.
+        num_sampler_gpus: Number of GPUs used by samplers, shared when needed.
         num_samplers_per_gpu: Maximum number of samplers sharing each GPU.
-        num_evaluator_gpus: Number of GPUs reserved for evaluators.
+        num_evaluator_gpus: Number of GPUs used by evaluators, shared when needed.
         num_evaluators_per_gpu: Maximum number of evaluators sharing each GPU.
         save_interval: Time in seconds between checkpoint saves.
         log_interval: Time in seconds between logging events.
@@ -118,12 +118,9 @@ class Runner:
         backend_kwargs = env_config["backend"]
         collection_kwargs = env_config.get("collection", {})
         evaluation_kwargs = env_config.get("evaluation", {})
-        env_provider = environment.EnvProvider
-        env_build = env_provider.build
-        env_meta = env_provider.get_spec(backend_kwargs)
-        env_spec = env_meta["env_spec"]
-        state_spec = env_meta["state_spec"]
-        action_spec = env_meta["action_spec"]
+        env_adapter = environment.EnvAdapter
+        env_builder = partial(env_adapter, **backend_kwargs)
+        env_spec = env_adapter.get_spec(env_builder)
 
         # Load agent module arguments from config
         learner_kwargs = agent_config.get("learner", {})
@@ -142,7 +139,7 @@ class Runner:
         for i in range(num_buffers):
             _, options = self.resources.get_allocation("memory", i)
             memory = agent.Memory.options(**options)
-            self.memories.append(memory.remote(**state_spec, **memory_kwargs))
+            self.memories.append(memory.remote(**env_spec, **memory_kwargs))
         memory = self.memories[0]
         prefetch_ref = memory.supports_prefetch.remote()
 
@@ -177,14 +174,12 @@ class Runner:
         policy_builder = partial(
             agent.Policy,
             network_kwargs=network_kwargs,
-            **action_spec,
+            **env_spec,
             **policy_kwargs,
         )
 
         # Initialize samplers
         self.samplers = []
-        role = "collection"
-        env_builder = partial(env_build, backend_kwargs=backend_kwargs, role=role)
         for i in range(num_samplers):
             device, options = self.resources.get_allocation("sampler", i)
             offset = 1000 + i * num_envs_per_sampler
@@ -209,8 +204,6 @@ class Runner:
 
         # Initialize evaluators
         self.evaluators = []
-        role = "evaluation"
-        env_builder = partial(env_build, backend_kwargs=backend_kwargs, role=role)
         for i in range(num_evaluators):
             device, options = self.resources.get_allocation("evaluator", i)
             offset = 2000 + i * num_envs_per_evaluator

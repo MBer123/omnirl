@@ -17,7 +17,7 @@ class Sampler:
     Args:
         policy_builder: Callable that builds a policy on the given device.
         collection_builder: Callable that builds the collection loop in this worker.
-        collection_fragment_length: Steps collected per environment per transfer.
+        collection_fragment_length: Number of steps collected per environment.
         device: Torch device to run the policy on.
         seed: Random seed used to ensure consistent results across runs.
     """

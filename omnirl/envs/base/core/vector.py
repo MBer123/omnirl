@@ -23,8 +23,8 @@ class BaseVectorEnv(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def step(self, actions: Any) -> tuple:
-        """Step all environments without resetting finished ones."""
+    def step(self, actions: dict) -> tuple:
+        """Step all environments with batched action fields without auto-reset."""
         raise NotImplementedError
 
     @abstractmethod
@@ -33,8 +33,19 @@ class BaseVectorEnv(ABC):
         raise NotImplementedError
 
     @staticmethod
+    def _batch_observations(observations):
+        """Stack each observation field along the environment axis."""
+        batch = {}
+        for name in observations[0]:
+            batch[name] = np.asarray([obs[name] for obs in observations])
+        return batch
+
+    @staticmethod
     def _batch_infos(infos):
         """Group info values by key and environment index."""
+        if not any(infos):
+            return {}
+
         batch = {}
         for i, info in enumerate(infos):
             for key, value in info.items():
@@ -69,14 +80,24 @@ class SyncVectorEnv(BaseVectorEnv):
             obs, info = self.envs[i].reset(seed=env_seed, **kwargs)
             observations.append(obs)
             infos.append(info)
-        return np.asarray(observations), self._batch_infos(infos)
+
+        return self._batch_observations(observations), self._batch_infos(infos)
 
     def step(self, actions):
         """Return the observations and outcomes of the current step."""
-        results = [env.step(action) for env, action in zip(self.envs, actions)]
+        if len(actions) == 1:
+            (name,) = actions
+            values = actions[name]
+            results = [env.step({name: values[i]}) for i, env in enumerate(self.envs)]
+        else:
+            results = []
+            for i, env in enumerate(self.envs):
+                action = {name: values[i] for name, values in actions.items()}
+                results.append(env.step(action))
+
         observations, rewards, terminated, truncated, infos = zip(*results)
         return (
-            np.asarray(observations),
+            self._batch_observations(observations),
             np.asarray(rewards),
             np.asarray(terminated, dtype=bool),
             np.asarray(truncated, dtype=bool),
@@ -174,14 +195,21 @@ class AsyncVectorEnv(BaseVectorEnv):
         for obs, info in self._request("reset", indices, payloads):
             observations.append(obs)
             infos.append(info)
-        return np.asarray(observations), self._batch_infos(infos)
+
+        return self._batch_observations(observations), self._batch_infos(infos)
 
     def step(self, actions):
         """Step all environments in parallel and return results in index order."""
-        results = self._request("step", range(len(self.conns)), actions)
+        indices = range(len(self.conns))
+        payloads = []
+        for i in indices:
+            action = {name: values[i] for name, values in actions.items()}
+            payloads.append(action)
+
+        results = self._request("step", indices, payloads)
         observations, rewards, terminated, truncated, infos = zip(*results)
         return (
-            np.asarray(observations),
+            self._batch_observations(observations),
             np.asarray(rewards),
             np.asarray(terminated, dtype=bool),
             np.asarray(truncated, dtype=bool),

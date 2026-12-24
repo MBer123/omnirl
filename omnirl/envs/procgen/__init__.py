@@ -1,7 +1,7 @@
 """Procgen environment backend."""
 
-from .backend import EnvAdapter, EnvProvider
+from .adapter import EnvAdapter
 from .collection import CollectionLoop
 from .evaluation import EvaluationLoop
 
-__all__ = ["EnvAdapter", "EnvProvider", "CollectionLoop", "EvaluationLoop"]
+__all__ = ["EnvAdapter", "CollectionLoop", "EvaluationLoop"]
