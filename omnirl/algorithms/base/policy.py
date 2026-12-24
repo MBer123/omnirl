@@ -1,16 +1,28 @@
+import math
 from abc import ABC, abstractmethod
+from functools import wraps
 
 import numpy as np
 import torch
-from numpy.typing import ArrayLike
-from torch.distributions import Categorical, Normal
 
 from omnirl.networks import (
-    DeepQNetwork,
     DeterministicActorNetwork,
+    QCriticNetwork,
     StochasticActorNetwork,
 )
 from omnirl.networks.base import CUDAGraphInference
+
+
+def policy_inference(method):
+    """Keep recurrent states mutable outside the inference call."""
+
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        context = torch.no_grad if self.recurrent else torch.inference_mode
+        with context():
+            return method(self, *args, **kwargs)
+
+    return run
 
 
 class BasePolicy(ABC):
@@ -23,8 +35,24 @@ class BasePolicy(ABC):
         if use_cuda_graph and not self.recurrent:
             self.inference = CUDAGraphInference(model)
 
-    def _forward(self, state, hidden_states):
-        """Run the network and preserve the recurrent state when applicable."""
+        # Initialize action scaling
+        self.action_spec = model.action_spec
+        self.action_scale = {}
+        self.action_bias = {}
+        bounds_kwargs = {"dtype": torch.float32, "device": self.device}
+        for name, spec in self.action_spec.items():
+            if spec["type"] == "continuous":
+                action_low = torch.tensor(spec["low"], **bounds_kwargs)
+                action_high = torch.tensor(spec["high"], **bounds_kwargs)
+                self.action_scale[name] = (action_high - action_low) / 2.0
+                self.action_bias[name] = (action_high + action_low) / 2.0
+
+    def _forward(self, observations, hidden_states):
+        """Move the observation batch to the model device and run inference."""
+        state = {}
+        for name, obs in observations.items():
+            state[name] = torch.as_tensor(obs, device=self.device).float()
+
         if self.recurrent:
             return self.inference(state, hidden_states)
 
@@ -36,12 +64,12 @@ class BasePolicy(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def choose_action(self, observations: ArrayLike) -> dict:
+    def choose_action(self, observations: dict, hidden_states=None) -> dict:
         """Return deterministic environment actions in env_action."""
         raise NotImplementedError
 
     @abstractmethod
-    def sample_action(self, observations: ArrayLike) -> dict:
+    def sample_action(self, observations: dict, hidden_states=None) -> dict:
         """Return action, env_action and extra_data for a batch of observations."""
         raise NotImplementedError
 
@@ -51,7 +79,7 @@ class EpsilonGreedyPolicy(BasePolicy):
     Shared exploration rule for discrete Q-learning policies.
 
     Args:
-        action_dim: Dimension of the environment action space.
+        action_spec: Specifications for discrete action fields.
         epsilon_start: Initial epsilon for epsilon-greedy exploration.
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
@@ -60,26 +88,38 @@ class EpsilonGreedyPolicy(BasePolicy):
 
     def __init__(
         self,
-        action_dim: int,
+        action_spec: dict,
         epsilon_start: float,
         epsilon_end: float,
         decay_steps: int,
         random_warmup: bool,
     ):
         # Initialize parameters
-        self.action_dim = action_dim
+        self.action_sizes = tuple(spec["n"] for spec in action_spec.values())
         self.epsilon = epsilon_start
         self.epsilon_start = epsilon_start
         self.epsilon_end = epsilon_end
-        self.epsilon_decay = (epsilon_end / epsilon_start) ** (1 / decay_steps)
+        ratio = epsilon_end / epsilon_start if epsilon_start else 0.0
+        self.epsilon_decay = ratio ** (1 / decay_steps)
         self.random_warmup = random_warmup
         self.version = -1
 
-    @torch.no_grad()
+    def _greedy_action(self, q_values):
+        """Decode joint indices only when the action has multiple fields."""
+        indices = torch.argmax(q_values, dim=-1).cpu().numpy()
+        if len(self.action_sizes) == 1:
+            (name,) = self.action_spec
+            return {name: indices}
+
+        values = np.unravel_index(indices, self.action_sizes)
+        return dict(zip(self.action_spec, values))
+
     def sample_action(self, observations, hidden_states=None):
         """Select epsilon-greedy actions for a batch of observations."""
-        batch_size = len(observations)
-        action = torch.randint(self.action_dim, (batch_size,)).numpy()
+        batch_size = len(next(iter(observations.values())))
+        action = {}
+        for name, spec in self.action_spec.items():
+            action[name] = torch.randint(spec["n"], (batch_size,)).numpy()
 
         if self.random_warmup and self.version == 0:
             random_mask = np.ones(batch_size, dtype=bool)
@@ -89,7 +129,9 @@ class EpsilonGreedyPolicy(BasePolicy):
         if self.recurrent or not random_mask.all():
             decision = self.choose_action(observations, hidden_states)
             hidden_states = decision["hidden_states"]
-            action = np.where(random_mask, action, decision["env_action"])
+            for name, values in action.items():
+                greedy = decision["env_action"][name]
+                action[name] = np.where(random_mask, values, greedy)
 
         return {
             "action": action,
@@ -104,12 +146,9 @@ class DQNPolicy(EpsilonGreedyPolicy):
     Shared epsilon-greedy policy for DQN, DDQN, and PER-DQN.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
-        network_kwargs: Keyword arguments used to build the Q-network.
-        is_continuous: Whether the action space is continuous.
-        action_low: Lower bounds of the continuous action space.
-        action_high: Upper bounds of the continuous action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
+        network_kwargs: Keyword arguments used to build the network.
         epsilon_start: Initial epsilon for epsilon-greedy exploration.
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
@@ -120,12 +159,9 @@ class DQNPolicy(EpsilonGreedyPolicy):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
-        action_low: np.ndarray | None = None,
-        action_high: np.ndarray | None = None,
         epsilon_start: float = 1.0,
         epsilon_end: float = 0.01,
         decay_steps: int = 100000,
@@ -139,14 +175,14 @@ class DQNPolicy(EpsilonGreedyPolicy):
         # Initialize online network
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
-        q_net = DeepQNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
+        q_net = QCriticNetwork(
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=network_kwargs,
         )
         super().__init__(
-            action_dim=action_dim,
+            action_spec=action_spec,
             epsilon_start=epsilon_start,
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
@@ -169,14 +205,13 @@ class DQNPolicy(EpsilonGreedyPolicy):
             new_epsilon = self.epsilon_start * self.epsilon_decay**self.version
             self.epsilon = max(self.epsilon_end, new_epsilon)
 
-    @torch.no_grad()
+    @policy_inference
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
-        state = torch.as_tensor(observations, device=self.device).float()
-        q_values, hidden_states = self._forward(state, hidden_states)
+        q_values, hidden_states = self._forward(observations, hidden_states)
 
-        action = torch.argmax(q_values, dim=-1)
-        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
+        env_action = self._greedy_action(q_values)
+        return {"env_action": env_action, "hidden_states": hidden_states}
 
 
 class DeterministicPolicy(BasePolicy):
@@ -184,12 +219,9 @@ class DeterministicPolicy(BasePolicy):
     Deterministic actor policy with Gaussian exploration noise.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for continuous action fields.
         network_kwargs: Keyword arguments used to build the actor network.
-        is_continuous: Whether the action space is continuous.
-        action_low: Lower bounds of the continuous action space.
-        action_high: Upper bounds of the continuous action space.
         action_noise: Standard deviation of Gaussian exploration noise.
         random_warmup: Whether fresh training uses random warm-up actions.
         use_cuda_graph: Capture and replay the feedforward actor on CUDA.
@@ -198,12 +230,9 @@ class DeterministicPolicy(BasePolicy):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
-        action_low: np.ndarray | None = None,
-        action_high: np.ndarray | None = None,
         action_noise: float = 0.1,
         random_warmup: bool = True,
         use_cuda_graph: bool = False,
@@ -216,23 +245,14 @@ class DeterministicPolicy(BasePolicy):
         self.action_noise = action_noise
         self.random_warmup = random_warmup
 
-        # Initialize action scaling
-        action_low = np.asarray(action_low, dtype=np.float32)
-        action_high = np.asarray(action_high, dtype=np.float32)
-
-        action_low = torch.tensor(action_low, device=self.device)
-        action_high = torch.tensor(action_high, device=self.device)
-        self.action_scale = (action_high - action_low) / 2.0
-        self.action_bias = (action_high + action_low) / 2.0
-
         # Initialize online network
         self.version = -1
         actor_kwargs = network_kwargs["actor"].copy()
         layer_type = actor_kwargs.pop("layer_type")
 
         actor = DeterministicActorNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=actor_kwargs,
         )
@@ -251,32 +271,39 @@ class DeterministicPolicy(BasePolicy):
         if version is not None:
             self.version = version
 
-    @torch.no_grad()
+    @policy_inference
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
-        state = torch.as_tensor(observations, device=self.device).float()
-        action, hidden_states = self._forward(state, hidden_states)
-        action = action * self.action_scale + self.action_bias
+        output, hidden_states = self._forward(observations, hidden_states)
+        env_action = {}
+        for name, action in output.items():
+            action = action * self.action_scale[name] + self.action_bias[name]
+            env_action[name] = action.cpu().numpy()
 
-        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
+        return {"env_action": env_action, "hidden_states": hidden_states}
 
-    @torch.no_grad()
+    @policy_inference
     def sample_action(self, observations, hidden_states=None):
         """Sample noisy normalized actions for a batch of observations."""
         warmup = self.random_warmup and self.version == 0
         if self.recurrent or not warmup:
-            state = torch.as_tensor(observations, device=self.device).float()
-            action, hidden_states = self._forward(state, hidden_states)
+            output, hidden_states = self._forward(observations, hidden_states)
 
-        if warmup:
-            scale = self.action_scale.expand(len(observations), -1)
-            action = torch.empty_like(scale).uniform_(-1, 1)
-        else:
-            noise = torch.randn_like(action) * self.action_noise
-            action = torch.clamp(action + noise, -1, 1)
+        batch_size = len(next(iter(observations.values())))
+        action = {}
+        env_action = {}
+        for name, spec in self.action_spec.items():
+            if warmup:
+                shape = (batch_size, *spec["shape"])
+                value = torch.empty(shape, device=self.device).uniform_(-1, 1)
+            else:
+                noise = torch.randn_like(output[name]) * self.action_noise
+                value = torch.clamp(output[name] + noise, -1, 1)
 
-        env_action = action * self.action_scale + self.action_bias
-        action, env_action = action.cpu().numpy(), env_action.cpu().numpy()
+            scaled = value * self.action_scale[name] + self.action_bias[name]
+            action[name] = value.cpu().numpy()
+            env_action[name] = scaled.cpu().numpy()
+
         return {
             "action": action,
             "env_action": env_action,
@@ -290,42 +317,23 @@ class StochasticPolicy(BasePolicy):
     Stochastic actor policy that returns log probabilities with sampled actions.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         network_kwargs: Keyword arguments used to build the actor network.
-        is_continuous: Whether the action space is continuous.
-        action_low: Lower bounds of the continuous action space.
-        action_high: Upper bounds of the continuous action space.
         use_cuda_graph: Capture and replay the feedforward actor on CUDA.
         device: Torch device to run the network on.
     """
 
     def __init__(
         self,
-        state_dim: int | tuple[int, ...],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
-        action_low: np.ndarray | None = None,
-        action_high: np.ndarray | None = None,
         use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
         # Initialize device
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
-
-        # Initialize parameters
-        self.is_continuous = is_continuous
-
-        # Initialize action scaling
-        if self.is_continuous:
-            action_low = np.asarray(action_low, dtype=np.float32)
-            action_high = np.asarray(action_high, dtype=np.float32)
-
-            action_low = torch.tensor(action_low, device=self.device)
-            action_high = torch.tensor(action_high, device=self.device)
-            self.action_scale = (action_high - action_low) / 2.0
-            self.action_bias = (action_high + action_low) / 2.0
 
         # Initialize actor network
         self.version = -1
@@ -335,9 +343,8 @@ class StochasticPolicy(BasePolicy):
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)
 
         actor = StochasticActorNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            is_continuous=is_continuous,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=layer_type,
             log_std_min=log_std_min,
             log_std_max=log_std_max,
@@ -358,40 +365,73 @@ class StochasticPolicy(BasePolicy):
         if version is not None:
             self.version = version
 
-    @torch.no_grad()
+    @staticmethod
+    def _sample_discrete(logits):
+        """Sample each categorical row and retain the normalized log probabilities."""
+        logits = logits - logits.logsumexp(dim=-1, keepdim=True)
+
+        probs = logits.softmax(dim=-1).reshape(-1, logits.shape[-1])
+        indices = torch.multinomial(probs, 1, replacement=True)
+        return indices.reshape(logits.shape[:-1]), logits
+
+    @staticmethod
+    def _sample_normal(params):
+        """Sample an unbounded Gaussian action before any environment scaling."""
+        mean = params["mean"]
+        std = params["log_std"].exp()
+        return torch.normal(mean, std), std
+
+    @policy_inference
     def choose_action(self, observations, hidden_states=None):
         """Select deterministic actions for a batch of observations."""
-        state = torch.as_tensor(observations, device=self.device).float()
-        output, hidden_states = self._forward(state, hidden_states)
+        output, hidden_states = self._forward(observations, hidden_states)
+        env_action = {}
+        for name, spec in self.action_spec.items():
+            params = output[name]
+            if spec["type"] == "continuous":
+                action_mean = params["mean"]
+                action = torch.tanh(action_mean)
+                action = action * self.action_scale[name] + self.action_bias[name]
+            else:
+                action = torch.argmax(params["logits"], dim=-1)
+            env_action[name] = action.cpu().numpy()
 
-        if self.is_continuous:
-            action_mean, _ = output
-            action = torch.tanh(action_mean)
-            action = action * self.action_scale + self.action_bias
-        else:
-            action = torch.argmax(output, dim=-1)
-        return {"env_action": action.cpu().numpy(), "hidden_states": hidden_states}
+        return {"env_action": env_action, "hidden_states": hidden_states}
 
-    @torch.no_grad()
+    @policy_inference
     def sample_action(self, observations, hidden_states=None):
         """Sample actions and log probabilities for a batch of observations."""
-        state = torch.as_tensor(observations, device=self.device).float()
-        output, hidden_states = self._forward(state, hidden_states)
+        output, hidden_states = self._forward(observations, hidden_states)
+        action = {}
+        env_action = {}
+        log_probs = []
+        for name, spec in self.action_spec.items():
+            params = output[name]
+            if spec["type"] == "continuous":
+                value, std = self._sample_normal(params)
+                error = (value - params["mean"]).square()
+                log_prob = -error / (2 * std.square()) - std.log()
+                log_prob = log_prob - math.log(math.sqrt(2 * math.pi))
+                if log_prob.ndim != 2:
+                    log_prob = log_prob.reshape(value.shape[0], -1)
+                log_prob = log_prob.sum(dim=-1)
+                action[name] = value.cpu().numpy()
+                scaled = torch.tanh(value) * self.action_scale[name]
+                env_action[name] = (scaled + self.action_bias[name]).cpu().numpy()
+            else:
+                value, logits = self._sample_discrete(params["logits"])
+                log_prob = logits.gather(-1, value.unsqueeze(-1)).squeeze(-1)
+                action[name] = value.cpu().numpy()
+                env_action[name] = action[name]
 
-        if self.is_continuous:
-            action_mean, action_log_std = output
-            dist = Normal(action_mean, action_log_std.exp())
-            action = dist.sample()
-            log_prob = dist.log_prob(action).sum(dim=-1)
-            env_action = torch.tanh(action) * self.action_scale + self.action_bias
-            action, env_action = action.cpu().numpy(), env_action.cpu().numpy()
+            log_probs.append(log_prob)
+
+        if len(log_probs) == 1:
+            log_prob = log_probs[0]
+        elif len(log_probs) == 2:
+            log_prob = log_probs[0] + log_probs[1]
         else:
-            dist = Categorical(logits=output)
-            action = dist.sample()
-            log_prob = dist.log_prob(action)
-            action = action.cpu().numpy()
-            env_action = action
-
+            log_prob = torch.stack(log_probs).sum(dim=0)
         log_prob = log_prob.cpu().numpy()
         extra_data = {"log_probs": log_prob}
         return {

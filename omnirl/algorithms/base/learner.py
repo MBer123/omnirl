@@ -1,4 +1,5 @@
 import copy
+import math
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -6,6 +7,7 @@ from collections.abc import Callable
 import numpy as np
 import torch
 import torch.distributed as torch_dist
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.distributions import Categorical, Normal
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -86,6 +88,13 @@ class BaseLearner(ABC):
     def _state_dict(model):
         """Return the model state as detached CPU tensors."""
         return {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    def _observation_tensors(self, observations):
+        """Transfer observations in their original dtype before converting to float."""
+        states = {}
+        for name, values in observations.items():
+            states[name] = torch.tensor(values, device=self.device).float()
+        return states
 
     def _loss_scales(self, batch_size, num_minibatches=1):
         """Weight each local mean by world_size * local_count / global_count."""
@@ -169,14 +178,14 @@ class DQNLearner(BaseLearner):
     Initialize shared DQN training parameters, Q-networks, and optimizer.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete action fields.
         network_builder: Constructor for the online Q-network.
-        network_kwargs: Layer type and keyword arguments for the feature network.
+        network_kwargs: Keyword arguments used to build the network.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
-        tau: Weight given to online network parameters in each target update.
-        lr: Learning rate for the online Q-network optimizer.
+        tau: Soft update coefficient for target network.
+        lr: Learning rate for the q net optimizer.
         max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -188,8 +197,8 @@ class DQNLearner(BaseLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_builder: Callable[..., torch.nn.Module],
         network_kwargs: dict,
         ckpt_dir: str = "checkpoints",
@@ -215,6 +224,7 @@ class DQNLearner(BaseLearner):
         )
 
         # Initialize parameters
+        self.action_spec = action_spec
         self.gamma = gamma
         self.tau = tau
         self.max_grad_norm = max_grad_norm
@@ -223,8 +233,8 @@ class DQNLearner(BaseLearner):
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = network_builder(
-            state_dim=state_dim,
-            action_dim=action_dim,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=network_kwargs,
         )
@@ -241,6 +251,24 @@ class DQNLearner(BaseLearner):
 
         # Initialize optimizer
         self.optimizer = optim.Adam(self.q_eval.parameters(), lr=lr)
+
+    def _prepare_batch(self, batch):
+        """Convert replay fields to tensors and encode the joint discrete action."""
+        states = self._observation_tensors(batch["states"])
+        next_states = self._observation_tensors(batch["next_states"])
+
+        actions_tensor = None
+        for name, spec in self.action_spec.items():
+            values = batch["actions"][name]
+            action = torch.tensor(values, dtype=torch.long, device=self.device)
+            if actions_tensor is None:
+                actions_tensor = action
+            else:
+                actions_tensor = actions_tensor * spec["n"] + action
+
+        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
+        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
+        return states, actions_tensor, rewards_tensor, next_states, terminals_tensor
 
     def _update_network_parameters(self, source_net, target_net):
         """Soft-update target network parameters from online network parameters."""
@@ -277,15 +305,22 @@ class DQNLearner(BaseLearner):
         target = hidden
         predictions = []
         successors = []
-        for t, observations in enumerate(states.unbind(1)):
+        num_steps = dones.size(1)
+        for t in range(num_steps):
+            observations = {}
+            next_obs = {}
+            for name, obs in states.items():
+                observations[name] = obs[:, t]
+                next_obs[name] = next_states[name][:, t]
+
             values, hidden = self.train_q_eval(observations, hidden)
             predictions.append(values)
             with torch.no_grad():
                 _, target = self.q_target(observations, target)
-                next_values = next_q_fn(next_states[:, t], hidden, target)
+                next_values = next_q_fn(next_obs, hidden, target)
                 successors.append(next_values)
 
-            if t + 1 < states.size(1):
+            if t + 1 < num_steps:
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
                     hidden = self.q_eval.reset_hidden_states(hidden, rows)
@@ -345,12 +380,12 @@ class DeterministicLearner(BaseLearner):
     Base learner for algorithms with a deterministic actor.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
-        network_kwargs: Layer types and keyword arguments for the actor and critics.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for continuous action fields.
+        network_kwargs: Keyword arguments used to build the networks.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
-        tau: Weight given to online network parameters in each target update.
+        tau: Soft update coefficient for target networks.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for each critic optimizer.
         critic_names: Attribute names for the online critics in this learner.
@@ -364,8 +399,8 @@ class DeterministicLearner(BaseLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
@@ -398,8 +433,8 @@ class DeterministicLearner(BaseLearner):
         actor_kwargs = network_kwargs["actor"].copy()
         actor_layer_type = actor_kwargs.pop("layer_type")
         actor = DeterministicActorNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=actor_layer_type,
             network_kwargs=actor_kwargs,
         )
@@ -422,8 +457,8 @@ class DeterministicLearner(BaseLearner):
         critic_layer_type = critic_kwargs.pop("layer_type")
         for name in critic_names:
             critic = QCriticNetwork(
-                state_dim=state_dim,
-                action_dim=action_dim,
+                obs_spec=obs_spec,
+                action_spec=action_spec,
                 layer_type=critic_layer_type,
                 network_kwargs=critic_kwargs,
             )
@@ -443,6 +478,20 @@ class DeterministicLearner(BaseLearner):
             setattr(self, f"target_{name}", target_critic)
             setattr(self, f"train_{name}", train_critic)
             setattr(self, f"{name}_optimizer", critic_optimizer)
+
+    def _prepare_batch(self, batch):
+        """Convert replay fields to tensors for continuous actions."""
+        states = self._observation_tensors(batch["states"])
+        next_states = self._observation_tensors(batch["next_states"])
+        field_args = {"dtype": torch.float32, "device": self.device}
+
+        actions = {}
+        for name, action in batch["actions"].items():
+            actions[name] = torch.tensor(action, **field_args)
+
+        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
+        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
+        return states, actions, rewards_tensor, next_states, terminals_tensor
 
     def _update_network_parameters(self, source_net, target_net):
         """Soft-update target network parameters from online network parameters."""
@@ -467,24 +516,34 @@ class DeterministicLearner(BaseLearner):
         target = hidden
         actions = []
         next_actions = []
-        for t, observations in enumerate(states.unbind(1)):
+        num_steps = dones.size(1)
+        for t in range(num_steps):
+            observations = {}
+            next_obs = {}
+            for name, obs in states.items():
+                observations[name] = obs[:, t]
+                next_obs[name] = next_states[name][:, t]
+
             if train:
                 action, hidden = self.train_actor(observations, hidden)
                 actions.append(action)
             with torch.no_grad():
                 _, target = self.target_actor(observations, target)
-                next_action, _ = self.target_actor(next_states[:, t], target)
+                next_action, _ = self.target_actor(next_obs, target)
                 next_actions.append(next_action)
 
-            if t + 1 < states.size(1):
+            if t + 1 < num_steps:
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
                     if train:
                         hidden = self.actor.reset_hidden_states(hidden, rows)
                     target = self.target_actor.reset_hidden_states(target, rows)
 
-        actions = torch.stack(actions, dim=1).flatten(0, 1) if train else None
-        next_actions = torch.stack(next_actions, dim=1).flatten(0, 1)
+        def flatten_steps(*steps):
+            return torch.stack(steps, dim=1).flatten(0, 1)
+
+        actions = tree_map(flatten_steps, *actions) if train else None
+        next_actions = tree_map(flatten_steps, *next_actions)
         return actions, next_actions
 
     def load_model(self, model_path):
@@ -504,17 +563,16 @@ class StochasticLearner(BaseLearner):
     Shared learner for a stochastic actor and a value critic.
 
     Args:
-        state_dim: Dimension of the environment state space.
-        action_dim: Dimension of the environment action space.
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
         network_kwargs: Keyword arguments used to build the networks.
-        is_continuous: Whether the action space is continuous.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
         ent_coef: Entropy regularization coefficient used to encourage exploration.
         vf_coef: Coefficient for the critic loss in the total optimization objective.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
-        max_grad_norm: Maximum gradient norm used for gradient clipping.
+        max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
         rank: Distributed learner rank.
@@ -525,10 +583,9 @@ class StochasticLearner(BaseLearner):
 
     def __init__(
         self,
-        state_dim: int | tuple[int, int, int],
-        action_dim: int,
+        obs_spec: dict,
+        action_spec: dict,
         network_kwargs: dict,
-        is_continuous: bool = False,
         ckpt_dir: str = "checkpoints",
         gamma: float = 0.99,
         ent_coef: float = 0.02,
@@ -557,7 +614,7 @@ class StochasticLearner(BaseLearner):
         self.gamma = gamma
         self.ent_coef = ent_coef
         self.vf_coef = vf_coef
-        self.is_continuous = is_continuous
+        self.action_spec = action_spec
         self.max_grad_norm = max_grad_norm
 
         # Initialize actor and critic networks
@@ -569,16 +626,15 @@ class StochasticLearner(BaseLearner):
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)
 
         actor = StochasticActorNetwork(
-            state_dim=state_dim,
-            action_dim=action_dim,
-            is_continuous=is_continuous,
+            obs_spec=obs_spec,
+            action_spec=action_spec,
             layer_type=actor_layer_type,
             log_std_min=log_std_min,
             log_std_max=log_std_max,
             network_kwargs=actor_kwargs,
         )
         critic = ValueCriticNetwork(
-            state_dim=state_dim,
+            obs_spec=obs_spec,
             layer_type=critic_layer_type,
             network_kwargs=critic_kwargs,
         )
@@ -596,6 +652,30 @@ class StochasticLearner(BaseLearner):
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
         self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=critic_lr)
 
+    def _prepare_batch(self, batch):
+        """Convert rollout fields to tensors and flatten critic inputs."""
+        states = self._observation_tensors(batch["states"])
+        next_states = self._observation_tensors(batch["next_states"])
+        flat_states = {}
+        flat_next_states = {}
+        for name, values in states.items():
+            flat_states[name] = values.flatten(0, 1)
+            flat_next_states[name] = next_states[name].flatten(0, 1)
+
+        actions = {}
+        for name, values in batch["actions"].items():
+            actions[name] = torch.tensor(values, device=self.device)
+
+        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
+        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
+        dones_tensor = torch.tensor(batch["dones"], device=self.device)
+
+        terminals_tensor = terminals_tensor.float()
+        dones_tensor = dones_tensor.float()
+
+        observations = states, flat_states, flat_next_states
+        return observations, actions, rewards_tensor, terminals_tensor, dones_tensor
+
     def get_weights(self):
         """Export actor network weights."""
         return self._state_dict(self.actor)
@@ -603,7 +683,8 @@ class StochasticLearner(BaseLearner):
     def _actor_outputs(self, states, dones, initial_states):
         """Return actor predictions in chunk-major order for all rollout steps."""
         if not self.actor.recurrent:
-            return self.train_actor(states.flatten(0, 1))
+            flat_states = tree_map(lambda value: value.flatten(0, 1), states)
+            return self.train_actor(flat_states)
 
         def to_network_layout(state):
             tensor = torch.as_tensor(state, device=self.device)
@@ -613,11 +694,16 @@ class StochasticLearner(BaseLearner):
         if initial_states is not None:
             hidden = tree_map(to_network_layout, initial_states)
         outputs = []
-        for t, observations in enumerate(states.unbind(1)):
+        num_steps = dones.size(1)
+        for t in range(num_steps):
+            observations = {}
+            for name, obs in states.items():
+                observations[name] = obs[:, t]
+
             output, hidden = self.train_actor(observations, hidden)
             outputs.append(output)
 
-            if t + 1 < states.size(1):
+            if t + 1 < num_steps:
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
                     hidden = self.actor.reset_hidden_states(hidden, rows=rows)
@@ -626,23 +712,34 @@ class StochasticLearner(BaseLearner):
 
     def _evaluate_action(self, output, actions_tensor):
         """Evaluate action log probabilities and entropies under the current policy."""
-        if self.is_continuous:
-            action_mean, action_log_std = output
+        log_probs = []
+        entropies = []
+        for name, spec in self.action_spec.items():
+            params = output[name]
+            action = actions_tensor[name]
+            if spec["type"] == "continuous":
+                action_mean = params["mean"]
+                action_log_std = params["log_std"]
+                action_std = action_log_std.exp()
+                dist = Normal(action_mean, action_std)
 
-            action_std = action_log_std.exp()
-            dist = Normal(action_mean, action_std)
+                dist_entropy = dist.entropy()
+                dist_entropy = dist_entropy.reshape(action.shape[0], -1).sum(dim=-1)
+                log_prob = dist.log_prob(action)
+                log_prob = log_prob.reshape(action.shape[0], -1).sum(dim=-1)
+            else:
+                dist = Categorical(logits=params["logits"])
+                dist_entropy = dist.entropy()
+                log_prob = dist.log_prob(action)
 
-            dist_entropy = dist.entropy().sum(dim=-1)
-            log_probs = dist.log_prob(actions_tensor).sum(dim=-1)
-        else:
-            dist = Categorical(logits=output)
-
-            dist_entropy = dist.entropy()
-            log_probs = dist.log_prob(actions_tensor)
+            if len(self.action_spec) == 1:
+                return {"log_probs": log_prob, "dist_entropy": dist_entropy}
+            log_probs.append(log_prob)
+            entropies.append(dist_entropy)
 
         return {
-            "log_probs": log_probs.view(-1),
-            "dist_entropy": dist_entropy.view(-1),
+            "log_probs": torch.stack(log_probs).sum(dim=0),
+            "dist_entropy": torch.stack(entropies).sum(dim=0),
         }
 
     def save_checkpoint(self):
@@ -681,6 +778,212 @@ class StochasticLearner(BaseLearner):
         self.version = ckpt["version"]
 
         return {"version": self.get_version(), "weights": self.get_weights()}
+
+    def load_model(self, model_path):
+        """Load actor from pre-trained model weights."""
+        path = os.path.join(self.ckpt_dir, model_path)
+        state_dict = torch.load(path, map_location=self.device)
+
+        # Load actor network
+        self.actor.load_state_dict(state_dict)
+
+        # Load model version
+        self.version = int(model_path.removeprefix("agent_").removesuffix(".pth"))
+
+
+class SoftActorCriticLearner(BaseLearner):
+    """
+    Shared learner for SAC and TQC with per-field temperature tuning.
+
+    Args:
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
+        network_kwargs: Keyword arguments used to build the networks.
+        ckpt_dir: Directory path to save model checkpoints.
+        gamma: Discount factor.
+        tau: Soft update coefficient for target networks.
+        alpha: Initial temperature for all fields or a value per action field.
+        target_entropy: Entropy targets by action field, inferred if omitted.
+        actor_lr: Learning rate for the actor optimizer.
+        alpha_lr: Learning rate for the temperature optimizer.
+        device: Torch device to run the networks on.
+        seed: Random seed used to ensure consistent results across runs.
+        rank: Distributed learner rank.
+        world_size: Total number of distributed learners.
+        master_addr: Master address used to initialize distributed training.
+        master_port: Master port used to initialize distributed training.
+    """
+
+    def __init__(
+        self,
+        obs_spec: dict,
+        action_spec: dict,
+        network_kwargs: dict,
+        ckpt_dir: str = "checkpoints",
+        gamma: float = 0.99,
+        tau: float = 0.005,
+        alpha: float | dict = 0.1,
+        target_entropy: dict | None = None,
+        actor_lr: float = 0.0003,
+        alpha_lr: float = 0.0003,
+        device: str = "cpu",
+        seed: int | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        master_addr: str = "127.0.0.1",
+        master_port: int = 29500,
+    ):
+        super().__init__(
+            seed=seed,
+            ckpt_dir=ckpt_dir,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            master_addr=master_addr,
+            master_port=master_port,
+        )
+
+        # Initialize parameters
+        self.gamma = gamma
+        self.tau = tau
+        self.action_spec = action_spec
+
+        # Initialize actor network
+        actor_kwargs = network_kwargs["actor"].copy()
+        actor_layer_type = actor_kwargs.pop("layer_type")
+        log_std_min = actor_kwargs.pop("log_std_min", -20.0)
+        log_std_max = actor_kwargs.pop("log_std_max", 2.0)
+
+        actor = StochasticActorNetwork(
+            obs_spec=obs_spec,
+            action_spec=action_spec,
+            layer_type=actor_layer_type,
+            log_std_min=log_std_min,
+            log_std_max=log_std_max,
+            network_kwargs=actor_kwargs,
+        )
+        self.actor = actor.to(self.device)
+        self.actor.train()
+        self.train_actor = self._wrap_ddp(self.actor)
+
+        # Initialize temperature
+        temperatures = []
+        targets = []
+        for name, spec in self.action_spec.items():
+            temperatures.append(alpha[name] if isinstance(alpha, dict) else alpha)
+            if target_entropy is not None:
+                targets.append(target_entropy[name])
+            elif spec["type"] == "continuous":
+                targets.append(-math.prod(spec["shape"]))
+            else:
+                targets.append(0.6 * math.log(spec["n"]))
+
+        options = {"dtype": torch.float32, "device": self.device}
+        self.target_entropy = torch.tensor(targets, **options)
+        values = torch.tensor(temperatures, **options)
+        self.log_alpha = values.log().requires_grad_()
+
+        # Initialize optimizer
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
+        self.alpha_optimizer = optim.Adam([self.log_alpha], lr=alpha_lr)
+
+    def _prepare_batch(self, batch):
+        """Convert replay fields and encode joint discrete action indices."""
+        states = self._observation_tensors(batch["states"])
+        next_states = self._observation_tensors(batch["next_states"])
+
+        rewards_tensor = torch.tensor(batch["rewards"], device=self.device)
+        terminals_tensor = torch.tensor(batch["terminals"], device=self.device)
+        rewards_tensor = rewards_tensor.reshape(-1, 1)
+        terminals_tensor = terminals_tensor.flatten()
+        batch_size = rewards_tensor.numel()
+
+        actions = {}
+        indices = None
+        for name, spec in self.action_spec.items():
+            action = torch.tensor(batch["actions"][name], device=self.device)
+            if spec["type"] == "continuous":
+                actions[name] = action.float().reshape(batch_size, *spec["shape"])
+            else:
+                action = action.long().reshape(batch_size, 1)
+                indices = action if indices is None else indices * spec["n"] + action
+
+        return states, actions, indices, rewards_tensor, next_states, terminals_tensor
+
+    def _update_network_parameters(self, source_net, target_net):
+        """Soft-update target network parameters from online network parameters."""
+        with torch.no_grad():
+            zip_params = zip(source_net.parameters(), target_net.parameters())
+            for source_params, target_params in zip_params:
+                params = self.tau * source_params + (1 - self.tau) * target_params
+                target_params.data.copy_(params)
+
+    def get_weights(self):
+        """Export actor network weights."""
+        return self._state_dict(self.actor)
+
+    def _sequence_outputs(self, states, next_states, dones, initial_states):
+        """Return current and successor policy outputs in fragment order."""
+
+        def to_network_layout(state):
+            tensor = torch.tensor(state, device=self.device)
+            return tensor.transpose(0, 1).contiguous()
+
+        hidden = tree_map(to_network_layout, initial_states)
+        outputs = []
+        next_outputs = []
+        for t in range(dones.size(1)):
+            observations = tree_map(lambda value: value[:, t], states)
+            next_obs = tree_map(lambda value: value[:, t], next_states)
+            output, hidden = self.train_actor(observations, hidden)
+            outputs.append(output)
+            with torch.no_grad():
+                next_output, _ = self.actor(next_obs, hidden)
+                next_outputs.append(next_output)
+
+            if t + 1 < dones.size(1):
+                rows = dones[:, t].nonzero().flatten()
+                if rows.numel():
+                    hidden = self.actor.reset_hidden_states(hidden, rows)
+
+        def flatten_steps(*steps):
+            return torch.stack(steps, dim=1).flatten(0, 1)
+
+        outputs = tree_map(flatten_steps, *outputs)
+        next_outputs = tree_map(flatten_steps, *next_outputs)
+        return outputs, next_outputs
+
+    def _sample_actions(self, output, reparameterize):
+        """Return continuous samples, joint discrete weights and per-field E[log pi]."""
+        actions = {}
+        joint_probs = None
+        expected_logs = []
+        for name, spec in self.action_spec.items():
+            params = output[name]
+            if spec["type"] == "continuous":
+                dist = Normal(params["mean"], params["log_std"].exp())
+                sample = dist.rsample() if reparameterize else dist.sample()
+                action = torch.tanh(sample)
+                actions[name] = action
+                correction = torch.log(1 - action.pow(2) + 1e-6)
+                logs = dist.log_prob(sample) - correction
+                logs = logs.reshape(logs.shape[0], -1)
+                expected_logs.append(logs.sum(dim=-1, keepdim=True))
+            else:
+                logs = F.log_softmax(params["logits"], dim=-1)
+                probs = logs.exp()
+                expected_logs.append((probs * logs).sum(dim=-1, keepdim=True))
+                if joint_probs is None:
+                    joint_probs = probs
+                else:
+                    joint = joint_probs.unsqueeze(-1) * probs.unsqueeze(1)
+                    joint_probs = joint.flatten(1)
+
+        if joint_probs is None:
+            joint_probs = 1.0
+        if len(expected_logs) == 1:
+            return actions, joint_probs, expected_logs[0]
+        return actions, joint_probs, torch.cat(expected_logs, dim=-1)
 
     def load_model(self, model_path):
         """Load actor from pre-trained model weights."""
