@@ -286,7 +286,7 @@ class Learner(SoftActorCriticLearner):
         # Load both online and target network
         self.actor.load_state_dict(ckpt["actor"])
 
-        critic_zip = zip(self.critics, ckpt["critics"], strick=True)
+        critic_zip = zip(self.critics, ckpt["critics"], strict=True)
         for critic, state_dict in critic_zip:
             critic.load_state_dict(state_dict)
 
