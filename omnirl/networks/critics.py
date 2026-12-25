@@ -145,20 +145,17 @@ class DuelingQNetwork(QCriticNetwork):
 
     def _build_output(self):
         """Initialize the value and advantage heads."""
-        return nn.ModuleDict(
-            {
-                "V": nn.Sequential(
-                    nn.Linear(self.head_dim, self.head_dim),
-                    nn.ReLU(),
-                    nn.Linear(self.head_dim, 1),
-                ),
-                "A": nn.Sequential(
-                    nn.Linear(self.head_dim, self.head_dim),
-                    nn.ReLU(),
-                    nn.Linear(self.head_dim, self.discrete_dim),
-                ),
-            }
+        state_value = nn.Sequential(
+            nn.Linear(self.head_dim, self.head_dim),
+            nn.ReLU(),
+            nn.Linear(self.head_dim, 1),
         )
+        advantage = nn.Sequential(
+            nn.Linear(self.head_dim, self.head_dim),
+            nn.ReLU(),
+            nn.Linear(self.head_dim, self.discrete_dim),
+        )
+        return nn.ModuleDict({"V": state_value, "A": advantage})
 
     def _forward_head(self, features):
         """Return Q-values for all actions given the input state."""

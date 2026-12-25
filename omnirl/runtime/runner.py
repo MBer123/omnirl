@@ -88,10 +88,8 @@ class Runner:
     ):
         # Initialize ray
         if not ray.is_initialized():
-            runtime_env = {
-                "working_dir": ".",
-                "excludes": ["**/*.ckpt", "**/*.csv", "**/*.pth"],
-            }
+            excludes = ["**/*.ckpt", "**/*.csv", "**/*.pth"]
+            runtime_env = {"working_dir": ".", "excludes": excludes}
             ray.init(runtime_env=runtime_env)
 
         # Initialize resource allocation

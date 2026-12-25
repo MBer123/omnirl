@@ -77,11 +77,8 @@ class ResourceAllocator:
 
             # Prefer new GPUs, then non-learner GPUs, then a single learner's GPU.
             allow_learner_sharing = len(learner_indices) < 2
-            shared_indices = [
-                index
-                for index in gpu_indices
-                if allow_learner_sharing or index not in learner_indices
-            ]
+            excluded_gpus = () if allow_learner_sharing else learner_indices
+            shared_indices = [i for i in gpu_indices if i not in excluded_gpus]
             shared_indices.sort(key=lambda index: index in learner_indices)
             new_gpus = min(num_gpus, self.available_gpus - len(gpu_indices))
 
