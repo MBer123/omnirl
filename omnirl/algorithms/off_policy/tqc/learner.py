@@ -286,12 +286,12 @@ class Learner(SoftActorCriticLearner):
         # Load both online and target network
         self.actor.load_state_dict(ckpt["actor"])
 
-        critic_zip = zip(self.critics, ckpt["critics"])
+        critic_zip = zip(self.critics, ckpt["critics"], strick=True)
         for critic, state_dict in critic_zip:
             critic.load_state_dict(state_dict)
 
-        target_critic_zip = zip(self.target_critics, ckpt["target_critics"])
-        for target_critic, state_dict in target_critic_zip:
+        target_zip = zip(self.target_critics, ckpt["target_critics"], strict=True)
+        for target_critic, state_dict in target_zip:
             target_critic.load_state_dict(state_dict)
 
         # Load alpha parameter
@@ -300,8 +300,8 @@ class Learner(SoftActorCriticLearner):
         # Load actor, critic and alpha optimizer state
         self.actor_optimizer.load_state_dict(ckpt["actor_optimizer"])
 
-        optimizer_zip = zip(self.critic_optimizers, ckpt["critic_optimizers"])
-        for optimizer, state_dict in optimizer_zip:
+        opt_zip = zip(self.critic_optimizers, ckpt["critic_optimizers"], strict=True)
+        for optimizer, state_dict in opt_zip:
             optimizer.load_state_dict(state_dict)
         self.alpha_optimizer.load_state_dict(ckpt["alpha_optimizer"])
 

@@ -37,6 +37,7 @@ class ImpalaCNN(nn.Module):
             layers.append(nn.MaxPool2d(kernel_size=3, stride=2, padding=1))
             for _ in range(num_blocks):
                 layers.append(ResidualBlock(out_channels, out_channels))
+
             stages.append(nn.Sequential(*layers))
             in_channels = out_channels
             height = (height + 1) // 2

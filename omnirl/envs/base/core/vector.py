@@ -95,7 +95,7 @@ class SyncVectorEnv(BaseVectorEnv):
                 action = {name: values[i] for name, values in actions.items()}
                 results.append(env.step(action))
 
-        observations, rewards, terminated, truncated, infos = zip(*results)
+        observations, rewards, terminated, truncated, infos = zip(*results, strick=True)
         return (
             self._batch_observations(observations),
             np.asarray(rewards),
@@ -207,7 +207,7 @@ class AsyncVectorEnv(BaseVectorEnv):
             payloads.append(action)
 
         results = self._request("step", indices, payloads)
-        observations, rewards, terminated, truncated, infos = zip(*results)
+        observations, rewards, terminated, truncated, infos = zip(*results, strick=True)
         return (
             self._batch_observations(observations),
             np.asarray(rewards),

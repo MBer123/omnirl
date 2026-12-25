@@ -76,13 +76,6 @@ class ResNet(nn.Module):
         super().__init__()
         self.normalize_images = normalize_images
 
-        if len(stage_channels) != len(blocks_per_stage):
-            raise ValueError(
-                "stage_channels and blocks_per_stage must have the same length"
-            )
-        if not stage_channels or any(blocks < 1 for blocks in blocks_per_stage):
-            raise ValueError("ResNet requires at least one block in every stage")
-
         _, _, in_channels = state_dim
         self.stem = nn.Sequential(
             nn.Conv2d(
@@ -98,19 +91,13 @@ class ResNet(nn.Module):
 
         stages = []
         in_channels = stem_channels
-        for stage_index, (out_channels, num_blocks) in enumerate(
-            zip(stage_channels, blocks_per_stage)
-        ):
-            blocks = [
-                ResidualBlock(
-                    in_channels,
-                    out_channels,
-                    stride=1 if stage_index == 0 else 2,
-                )
-            ]
-            blocks.extend(
-                ResidualBlock(out_channels, out_channels) for _ in range(num_blocks - 1)
-            )
+        stage_zip = zip(stage_channels, blocks_per_stage, strict=True)
+        for stage_index, (out_channels, num_blocks) in enumerate(stage_zip):
+            stride = 1 if stage_index == 0 else 2
+            blocks = [ResidualBlock(in_channels, out_channels, stride=stride)]
+            for _ in range(1, num_blocks):
+                blocks.append(ResidualBlock(out_channels, out_channels))
+
             stages.append(nn.Sequential(*blocks))
             in_channels = out_channels
 
