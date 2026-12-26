@@ -388,8 +388,8 @@ class RecurrentActorCriticTestCase(RecurrentReplayTestCase):
             patch.multiple(torch, **thread_settings),
         ):
             torch.manual_seed(37)
-            options = dict(network_kwargs=network, ckpt_dir=ckpt_dir)
-            return learner_class(SCALAR_OBS, action_spec, **options, **kwargs)
+            kwargs.setdefault("network_kwargs", network)
+            return learner_class(SCALAR_OBS, action_spec, ckpt_dir=ckpt_dir, **kwargs)
 
 
 class RecurrentIMPALATest(RecurrentActorCriticTestCase):
@@ -417,6 +417,80 @@ class RecurrentIMPALATest(RecurrentActorCriticTestCase):
 
 
 class RecurrentDDPGTest(RecurrentActorCriticTestCase):
+    def test_shared_encoder_gradient_sources(self):
+        from omnirl.algorithms.off_policy import ddpg
+
+        encoders = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
+        head = {"layer_type": "MLP", "mlp_hidden_dims": [8]}
+        network = {"encoders": encoders, "actor": head, "critic": head}
+        action = {**CONTINUOUS["action"], "low": -1.0, "high": 1.0}
+        args = SCALAR_OBS, {"action": action}, network
+        batch = self.batch
+        batch["actions"] = {"action": batch["states"]["state"] / 5}
+        learner_class = ddpg.Learner.__ray_metadata__.modified_class
+        settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        gradients = {}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+            patch.multiple(torch, **settings),
+        ):
+            options = dict(ckpt_dir=ckpt_dir, actor_lr=0.001, critic_lr=0.002, tau=0.25)
+            for source in ("actor", "critic", "both"):
+                torch.manual_seed(37)
+                learner = learner_class(*args, encoder_grad=source, **options)
+                weight = learner.encoder.fusion.lstm.weight_ih_l0
+                initial = weight.detach().clone()
+                learner.learn(batch)
+                gradients[source] = weight.grad
+                self.assertGreater(weight.grad.norm().item(), 0)
+                optimizer = learner.encoder_optimizer
+                self.assertEqual(optimizer.state[weight]["step"], 1)
+                lr = 0.001 if source == "actor" else 0.002
+                self.assertEqual(optimizer.param_groups[0]["lr"], lr)
+                target = learner.target_encoder.fusion.lstm.weight_ih_l0
+                torch.testing.assert_close(target, initial.lerp(weight, learner.tau))
+
+            expected = gradients["actor"] + gradients["critic"]
+            torch.testing.assert_close(gradients["both"], expected)
+
+            learner.save_checkpoint()
+            restored = learner_class(*args, **options)
+            checkpoint = restored.load_checkpoint()
+            for name in ("encoder", "target_encoder", "encoder_optimizer"):
+                expected = getattr(learner, name).state_dict()
+                actual = getattr(restored, name).state_dict()
+                torch.testing.assert_close(actual, expected)
+
+            policy = ddpg.Policy(*args)
+            policy.set_weights(**checkpoint)
+            inputs = tree_map(lambda values: values[:, 0], batch["states"])
+            chosen = policy.choose_action(inputs)
+            with torch.no_grad():
+                encoded, hidden = learner.encoder(tree_map(torch.from_numpy, inputs))
+                expected = learner.actor(encoded)["action"]
+            torch.testing.assert_close(chosen["hidden_states"], hidden)
+            np.testing.assert_allclose(chosen["env_action"]["action"], expected.numpy())
+
+    @torch.no_grad()
+    def test_target_actor_history_uses_target_encoder(self):
+        from omnirl.algorithms.off_policy import ddpg
+
+        head = {"layer_type": "MLP", "mlp_hidden_dims": [4]}
+        actor = {"layer_type": "LSTM", "lstm_hidden_dim": 2}
+        network = {"encoders": head, "actor": actor, "critic": head}
+        learner = self.make_learner(ddpg, network_kwargs=network)
+        states = tree_map(torch.from_numpy, self.batch["states"])
+        next_states = tree_map(torch.from_numpy, self.batch["next_states"])
+        dones = torch.from_numpy(self.batch["dones"])
+        args = states, next_states, dones, self.batch["initial_hidden_states"]
+
+        actions, targets, *_ = learner._sequence_actions(*args)
+        learner.encoder.fusion[0].bias.add_(1.0)
+        updated, new_targets, *_ = learner._sequence_actions(*args)
+        self.assertFalse(torch.equal(actions["action"], updated["action"]))
+        torch.testing.assert_close(targets, new_targets)
+
     def test_replay_update_matches_episode_prefixes(self):
         from omnirl.algorithms.off_policy import ddpg
 

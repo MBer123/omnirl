@@ -25,6 +25,8 @@ class Learner(DeterministicLearner):
         delay_time: Update interval for the actor and target networks.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for both critic optimizers.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Use actor, critic or both to update the shared encoder.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
         rank: Distributed learner rank.
@@ -46,6 +48,8 @@ class Learner(DeterministicLearner):
         delay_time: int = 2,
         actor_lr: float = 0.0003,
         critic_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         device: str = "cpu",
         seed: int | None = None,
         rank: int = 0,
@@ -62,6 +66,8 @@ class Learner(DeterministicLearner):
             tau=tau,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            encoder_lr=encoder_lr,
+            encoder_grad=encoder_grad,
             critic_names=("critic_1", "critic_2"),
             device=device,
             seed=seed,
@@ -85,22 +91,34 @@ class Learner(DeterministicLearner):
         loss_scale = self._loss_scales(batch_size)[0]
         update_actor = (self.version + 1) % self.delay_time == 0
 
-        if self.actor.recurrent:
+        if self.recurrent:
             dones = torch.tensor(batch["dones"], device=self.device)
-            new_actions, next_actions = self._sequence_actions(
+            new_actions, next_actions, *encoder_outputs = self._sequence_actions(
                 states=states,
                 next_states=next_states,
                 dones=dones,
                 initial_states=batch["initial_hidden_states"],
                 train=update_actor,
             )
-            states = tree_map(lambda x: x.flatten(0, 1), states)
-            next_states = tree_map(lambda x: x.flatten(0, 1), next_states)
+            if encoder_outputs:
+                features, shared, states, next_states = encoder_outputs
+
+            if self.actor.recurrent:
+                states = tree_map(lambda x: x.flatten(0, 1), states)
+                next_states = tree_map(lambda x: x.flatten(0, 1), next_states)
+
             actions = tree_map(lambda x: x.flatten(0, 1), actions)
             rewards_tensor = rewards_tensor.flatten()
             terminals_tensor = terminals_tensor.flatten()
         else:
-            new_actions = self.train_actor(states) if update_actor else None
+            actor_input = states
+            if self.encoder is not None:
+                features = self.train_encoder(states)
+                shared, actor_input, states = self._detach_shared_features(features)
+                with torch.no_grad():
+                    next_states = self.target_encoder(next_states)
+
+            new_actions = self.train_actor(actor_input) if update_actor else None
             with torch.no_grad():
                 next_actions = self.target_actor(next_states)
 
@@ -136,6 +154,11 @@ class Learner(DeterministicLearner):
         # Delay update actor
         self.version += 1
         if not update_actor:
+            if self.encoder_optimizer is not None and self.encoder_grad != "actor":
+                self.encoder_optimizer.zero_grad()
+                features.backward(shared.grad)
+                self.encoder_optimizer.step()
+
             return {
                 "log": {
                     "actor_loss": 0,
@@ -151,6 +174,8 @@ class Learner(DeterministicLearner):
             p.requires_grad_(False)
 
         # Update actor network
+        if self.encoder is not None:
+            states = states.detach()
         actor_loss = -torch.mean(self.critic_1(states, action=new_actions))
         self.actor_optimizer.zero_grad()
         actor_loss.backward(gradient=loss_scale)
@@ -160,10 +185,17 @@ class Learner(DeterministicLearner):
         for p in self.critic_1.parameters():
             p.requires_grad_(True)
 
+        if self.encoder_optimizer is not None:
+            self.encoder_optimizer.zero_grad()
+            features.backward(shared.grad)
+            self.encoder_optimizer.step()
+
         # Soft update target network
         self._update_network_parameters(self.actor, self.target_actor)
         self._update_network_parameters(self.critic_1, self.target_critic_1)
         self._update_network_parameters(self.critic_2, self.target_critic_2)
+        if self.encoder is not None:
+            self._update_network_parameters(self.encoder, self.target_encoder)
 
         return {
             "log": {
@@ -194,10 +226,15 @@ class Learner(DeterministicLearner):
             "critic_2_optimizer": self.critic_2_optimizer.state_dict(),
             "version": self.version,
         }
+        if self.encoder is not None:
+            ckpt["encoder"] = self._state_dict(self.encoder)
+            ckpt["target_encoder"] = self._state_dict(self.target_encoder)
+        if self.encoder_optimizer is not None:
+            ckpt["encoder_optimizer"] = self.encoder_optimizer.state_dict()
         torch.save(ckpt, path)
 
         eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
-        torch.save(self._state_dict(self.actor), eval_path)
+        torch.save(self.get_weights(), eval_path)
 
     def load_checkpoint(self):
         """Load actor, critic and optimizer from checkpoint file."""
@@ -212,11 +249,16 @@ class Learner(DeterministicLearner):
         self.critic_2.load_state_dict(ckpt["critic_2"])
         self.target_critic_1.load_state_dict(ckpt["target_critic_1"])
         self.target_critic_2.load_state_dict(ckpt["target_critic_2"])
+        if self.encoder is not None:
+            self.encoder.load_state_dict(ckpt["encoder"])
+            self.target_encoder.load_state_dict(ckpt["target_encoder"])
 
         # Load actor and critic optimizer state
         self.actor_optimizer.load_state_dict(ckpt["actor_optimizer"])
         self.critic_1_optimizer.load_state_dict(ckpt["critic_1_optimizer"])
         self.critic_2_optimizer.load_state_dict(ckpt["critic_2_optimizer"])
+        if self.encoder_optimizer is not None:
+            self.encoder_optimizer.load_state_dict(ckpt["encoder_optimizer"])
 
         # Load model version
         self.version = ckpt["version"]
