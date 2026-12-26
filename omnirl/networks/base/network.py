@@ -13,14 +13,14 @@ class Network(nn.Module, ABC):
     An observation encoder followed by an actor or critic head.
 
     Args:
-        obs_spec: Shape and data type of each observation field.
+        input_spec: Observation specification or encoded feature dimension.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
     """
 
     def __init__(
         self,
-        obs_spec: dict,
+        input_spec: dict | int,
         layer_type: str,
         network_kwargs: dict,
     ):
@@ -32,12 +32,14 @@ class Network(nn.Module, ABC):
         self.encoder = None
         self.input_name = None
 
-        if encoders:
-            self.encoder = Encoder(obs_spec, encoders)
+        if isinstance(input_spec, int):
+            input_dim = input_spec
+        elif encoders:
+            self.encoder = Encoder(input_spec, encoders)
             input_dim = self.encoder.output_dim
         else:
-            (self.input_name,) = obs_spec
-            shape = obs_spec[self.input_name]["shape"]
+            (self.input_name,) = input_spec
+            shape = input_spec[self.input_name]["shape"]
             layer = Encoder.layer_types[layer_type]
             input_dim = shape[-1] if layer_type == "MLP" or layer.recurrent else shape
 

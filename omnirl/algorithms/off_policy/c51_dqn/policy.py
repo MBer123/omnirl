@@ -48,7 +48,7 @@ class Policy(EpsilonGreedyPolicy):
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = CategoricalQNetwork(
-            obs_spec=obs_spec,
+            input_spec=obs_spec,
             action_spec=action_spec,
             layer_type=layer_type,
             num_atoms=num_atoms,

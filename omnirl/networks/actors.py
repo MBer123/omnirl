@@ -11,7 +11,7 @@ class StochasticActorNetwork(Network):
     A simple actor network.
 
     Args:
-        obs_spec: Shape and data type of each observation field.
+        input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete and continuous action fields.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
@@ -21,14 +21,14 @@ class StochasticActorNetwork(Network):
 
     def __init__(
         self,
-        obs_spec: dict,
+        input_spec: dict | int,
         action_spec: dict,
         layer_type: str,
         network_kwargs: dict,
         log_std_min: float = -20.0,
         log_std_max: float = 2.0,
     ):
-        super().__init__(obs_spec, layer_type, network_kwargs)
+        super().__init__(input_spec, layer_type, network_kwargs)
 
         # Initialize network configuration
         self.action_spec = action_spec
@@ -76,7 +76,7 @@ class DeterministicActorNetwork(Network):
     A simple actor network.
 
     Args:
-        obs_spec: Shape and data type of each observation field.
+        input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for continuous action fields.
         layer_type: Type of feature network to use.
         network_kwargs: Keyword arguments used to build the feature network.
@@ -84,12 +84,12 @@ class DeterministicActorNetwork(Network):
 
     def __init__(
         self,
-        obs_spec: dict,
+        input_spec: dict | int,
         action_spec: dict,
         layer_type: str,
         network_kwargs: dict,
     ):
-        super().__init__(obs_spec, layer_type, network_kwargs)
+        super().__init__(input_spec, layer_type, network_kwargs)
 
         self.action_spec = action_spec
 

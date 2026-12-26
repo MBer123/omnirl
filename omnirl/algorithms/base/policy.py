@@ -176,7 +176,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = QCriticNetwork(
-            obs_spec=obs_spec,
+            input_spec=obs_spec,
             action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=network_kwargs,
@@ -248,10 +248,13 @@ class DeterministicPolicy(BasePolicy):
         # Initialize online network
         self.version = -1
         actor_kwargs = network_kwargs["actor"].copy()
+        encoders = network_kwargs.get("encoders")
+        actor_kwargs["encoders"] = encoders or actor_kwargs.get("encoders")
+
         layer_type = actor_kwargs.pop("layer_type")
 
         actor = DeterministicActorNetwork(
-            obs_spec=obs_spec,
+            input_spec=obs_spec,
             action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=actor_kwargs,
@@ -338,12 +341,15 @@ class StochasticPolicy(BasePolicy):
         # Initialize actor network
         self.version = -1
         actor_kwargs = network_kwargs["actor"].copy()
+        encoders = network_kwargs.get("encoders")
+        actor_kwargs["encoders"] = encoders or actor_kwargs.get("encoders")
+
         layer_type = actor_kwargs.pop("layer_type")
         log_std_min = actor_kwargs.pop("log_std_min", -20.0)
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)
 
         actor = StochasticActorNetwork(
-            obs_spec=obs_spec,
+            input_spec=obs_spec,
             action_spec=action_spec,
             layer_type=layer_type,
             log_std_min=log_std_min,

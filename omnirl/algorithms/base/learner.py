@@ -18,6 +18,7 @@ from omnirl.networks import (
     StochasticActorNetwork,
     ValueCriticNetwork,
 )
+from omnirl.networks.base import Encoder
 from omnirl.utils import set_global_seed, tree_map
 
 
@@ -83,6 +84,39 @@ class BaseLearner(ABC):
 
         ddp_kwargs = {"device_ids": [0]} if self.device.type == "cuda" else {}
         return DDP(network, **ddp_kwargs)
+
+    def _init_encoder(self, obs_spec, network_kwargs, actor_lr, critic_lr, encoder_lr):
+        """Initialize the shared encoder and return the input spec for both heads."""
+        self.encoder = None
+        self.train_encoder = None
+        self.encoder_optimizer = None
+
+        encoders = network_kwargs.get("encoders")
+        if not encoders:
+            return obs_spec
+
+        self.encoder = Encoder(obs_spec, encoders).to(self.device)
+        self.encoder.train()
+        self.train_encoder = self.encoder
+        encoder_params = [p for p in self.encoder.parameters() if p.requires_grad]
+        if encoder_params:
+            self.train_encoder = self._wrap_ddp(self.encoder)
+            if encoder_lr is None:
+                encoder_lr = actor_lr if self.encoder_grad == "actor" else critic_lr
+            self.encoder_optimizer = optim.Adam(encoder_params, lr=encoder_lr)
+
+        return self.encoder.output_dim
+
+    def _detach_shared_features(self, features):
+        """Route actor and critic gradients through the same shared tensor."""
+        shared = features.detach().requires_grad_(features.requires_grad)
+        actor_input = critic_input = shared
+        if self.encoder_grad == "actor":
+            critic_input = shared.detach()
+        elif self.encoder_grad == "critic":
+            actor_input = shared.detach()
+
+        return shared, actor_input, critic_input
 
     @staticmethod
     def _state_dict(model):
@@ -233,7 +267,7 @@ class DQNLearner(BaseLearner):
         network_kwargs = network_kwargs.copy()
         layer_type = network_kwargs.pop("layer_type")
         q_net = network_builder(
-            obs_spec=obs_spec,
+            input_spec=obs_spec,
             action_spec=action_spec,
             layer_type=layer_type,
             network_kwargs=network_kwargs,
@@ -388,6 +422,8 @@ class DeterministicLearner(BaseLearner):
         tau: Soft update coefficient for target networks.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for each critic optimizer.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Whether the actor, critic or both update the shared encoder.
         critic_names: Attribute names for the online critics in this learner.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -407,6 +443,8 @@ class DeterministicLearner(BaseLearner):
         tau: float = 0.005,
         actor_lr: float = 0.0003,
         critic_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         critic_names: tuple[str, ...] = ("critic",),
         device: str = "cpu",
         seed: int | None = None,
@@ -428,12 +466,26 @@ class DeterministicLearner(BaseLearner):
         # Initialize parameters
         self.gamma = gamma
         self.tau = tau
+        self.encoder_grad = encoder_grad
+
+        # Initialize shared encoder
+        input_spec = self._init_encoder(
+            obs_spec,
+            network_kwargs,
+            actor_lr,
+            critic_lr,
+            encoder_lr,
+        )
+        self.target_encoder = None
+        if self.encoder is not None:
+            self.target_encoder = copy.deepcopy(self.encoder).to(self.device)
+            self.target_encoder.eval()
 
         # Initialize actor and target actor
         actor_kwargs = network_kwargs["actor"].copy()
         actor_layer_type = actor_kwargs.pop("layer_type")
         actor = DeterministicActorNetwork(
-            obs_spec=obs_spec,
+            input_spec=input_spec,
             action_spec=action_spec,
             layer_type=actor_layer_type,
             network_kwargs=actor_kwargs,
@@ -449,6 +501,9 @@ class DeterministicLearner(BaseLearner):
         if self.is_distributed:
             self.target_actor.load_state_dict(self.actor.state_dict())
 
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        self.recurrent = self.actor.recurrent or encoder_recurrent
+
         # Initialize optimizer
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
 
@@ -457,7 +512,7 @@ class DeterministicLearner(BaseLearner):
         critic_layer_type = critic_kwargs.pop("layer_type")
         for name in critic_names:
             critic = QCriticNetwork(
-                obs_spec=obs_spec,
+                input_spec=input_spec,
                 action_spec=action_spec,
                 layer_type=critic_layer_type,
                 network_kwargs=critic_kwargs,
@@ -502,48 +557,73 @@ class DeterministicLearner(BaseLearner):
                 target_params.data.copy_(params)
 
     def get_weights(self):
-        """Export actor network weights."""
-        return self._state_dict(self.actor)
+        """Export actor and shared encoder weights for the policy."""
+        weights = self._state_dict(self.actor)
+        if self.encoder is not None:
+            for name, value in self._state_dict(self.encoder).items():
+                weights[f"encoder.{name}"] = value
+        return weights
 
     def _sequence_actions(self, states, next_states, dones, initial_states, train=True):
-        """Return target successor actions and, when due, online actions."""
+        """Return policy actions and any shared features needed by the critic."""
 
         def to_network_layout(state):
             tensor = torch.tensor(state, device=self.device)
             return tensor.transpose(0, 1).contiguous()
 
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        network = self.train_encoder if encoder_recurrent else self.train_actor
+        target_network = self.target_encoder if encoder_recurrent else self.target_actor
+        encode_first = self.encoder is not None and not encoder_recurrent
+        if encode_first:
+            features = self.train_encoder(states)
+            with torch.no_grad():
+                target_features = self.target_encoder(states)
+                next_states = self.target_encoder(next_states)
+            shared, states, critic_input = self._detach_shared_features(features)
+
+        run_online = train or encoder_recurrent
         hidden = tree_map(to_network_layout, initial_states)
         target = hidden
-        actions = []
-        next_actions = []
+        outputs = []
+        next_outputs = []
         num_steps = dones.size(1)
         for t in range(num_steps):
-            observations = {}
-            next_obs = {}
-            for name, obs in states.items():
-                observations[name] = obs[:, t]
-                next_obs[name] = next_states[name][:, t]
+            observations = tree_map(lambda value: value[:, t], states)
+            target_obs = target_features[:, t] if encode_first else observations
+            next_obs = tree_map(lambda value: value[:, t], next_states)
 
-            if train:
-                action, hidden = self.train_actor(observations, hidden)
-                actions.append(action)
+            if run_online:
+                output, hidden = network(observations, hidden)
+                outputs.append(output)
             with torch.no_grad():
-                _, target = self.target_actor(observations, target)
-                next_action, _ = self.target_actor(next_obs, target)
-                next_actions.append(next_action)
+                _, target = target_network(target_obs, target)
+                next_output, _ = target_network(next_obs, target)
+                next_outputs.append(next_output)
 
             if t + 1 < num_steps:
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
-                    if train:
+                    if run_online:
                         hidden = self.actor.reset_hidden_states(hidden, rows)
                     target = self.target_actor.reset_hidden_states(target, rows)
 
         def flatten_steps(*steps):
             return torch.stack(steps, dim=1).flatten(0, 1)
 
-        actions = tree_map(flatten_steps, *actions) if train else None
-        next_actions = tree_map(flatten_steps, *next_actions)
+        if encoder_recurrent:
+            features = flatten_steps(*outputs)
+            next_states = flatten_steps(*next_outputs)
+            shared, actor_input, critic_input = self._detach_shared_features(features)
+            actions = self.train_actor(actor_input) if train else None
+            with torch.no_grad():
+                next_actions = self.target_actor(next_states)
+        else:
+            actions = tree_map(flatten_steps, *outputs) if train else None
+            next_actions = tree_map(flatten_steps, *next_outputs)
+
+        if self.encoder is not None:
+            return actions, next_actions, features, shared, critic_input, next_states
         return actions, next_actions
 
     def load_model(self, model_path):
@@ -552,6 +632,11 @@ class DeterministicLearner(BaseLearner):
         state_dict = torch.load(path, map_location=self.device)
 
         # Load actor network
+        if self.encoder is not None:
+            encoder_weights = {}
+            for name in self.encoder.state_dict():
+                encoder_weights[name] = state_dict.pop(f"encoder.{name}")
+            self.encoder.load_state_dict(encoder_weights)
         self.actor.load_state_dict(state_dict)
 
         # Load model version
@@ -572,6 +657,8 @@ class StochasticLearner(BaseLearner):
         vf_coef: Coefficient for the critic loss in the total optimization objective.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -592,6 +679,8 @@ class StochasticLearner(BaseLearner):
         vf_coef: float = 0.5,
         actor_lr: float = 0.0003,
         critic_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         max_grad_norm: float = 0.5,
         device: str = "cpu",
         seed: int | None = None,
@@ -616,6 +705,16 @@ class StochasticLearner(BaseLearner):
         self.vf_coef = vf_coef
         self.action_spec = action_spec
         self.max_grad_norm = max_grad_norm
+        self.encoder_grad = encoder_grad
+
+        # Initialize shared encoder
+        input_spec = self._init_encoder(
+            obs_spec,
+            network_kwargs,
+            actor_lr,
+            critic_lr,
+            encoder_lr,
+        )
 
         # Initialize actor and critic networks
         actor_kwargs = network_kwargs["actor"].copy()
@@ -626,7 +725,7 @@ class StochasticLearner(BaseLearner):
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)
 
         actor = StochasticActorNetwork(
-            obs_spec=obs_spec,
+            input_spec=input_spec,
             action_spec=action_spec,
             layer_type=actor_layer_type,
             log_std_min=log_std_min,
@@ -634,7 +733,7 @@ class StochasticLearner(BaseLearner):
             network_kwargs=actor_kwargs,
         )
         critic = ValueCriticNetwork(
-            obs_spec=obs_spec,
+            input_spec=input_spec,
             layer_type=critic_layer_type,
             network_kwargs=critic_kwargs,
         )
@@ -647,6 +746,9 @@ class StochasticLearner(BaseLearner):
 
         self.train_actor = self._wrap_ddp(self.actor)
         self.train_critic = self._wrap_ddp(self.critic)
+
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        self.recurrent = self.actor.recurrent or encoder_recurrent
 
         # Initialize optimizer
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=actor_lr)
@@ -677,12 +779,16 @@ class StochasticLearner(BaseLearner):
         return observations, actions, rewards_tensor, terminals_tensor, dones_tensor
 
     def get_weights(self):
-        """Export actor network weights."""
-        return self._state_dict(self.actor)
+        """Export actor and shared encoder weights for the policy."""
+        weights = self._state_dict(self.actor)
+        if self.encoder is not None:
+            for name, value in self._state_dict(self.encoder).items():
+                weights[f"encoder.{name}"] = value
+        return weights
 
-    def _actor_outputs(self, states, dones, initial_states):
-        """Return actor predictions in chunk-major order for all rollout steps."""
-        if not self.actor.recurrent:
+    def _actor_outputs(self, states, dones, initial_states, next_states=None, act=True):
+        """Return actor predictions and any recurrent features for the critic."""
+        if not self.recurrent:
             flat_states = tree_map(lambda value: value.flatten(0, 1), states)
             return self.train_actor(flat_states)
 
@@ -693,20 +799,39 @@ class StochasticLearner(BaseLearner):
         hidden = None
         if initial_states is not None:
             hidden = tree_map(to_network_layout, initial_states)
+
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        network = self.train_encoder if encoder_recurrent else self.train_actor
+        encode_next = encoder_recurrent and next_states is not None
+        if encode_next:
+            next_states = tree_map(lambda x: x.unflatten(0, dones.shape), next_states)
+            next_outputs = []
+
         outputs = []
         num_steps = dones.size(1)
         for t in range(num_steps):
-            observations = {}
-            for name, obs in states.items():
-                observations[name] = obs[:, t]
-
-            output, hidden = self.train_actor(observations, hidden)
+            observations = tree_map(lambda value: value[:, t], states)
+            output, hidden = network(observations, hidden)
             outputs.append(output)
+            if encode_next:
+                with torch.no_grad():
+                    next_obs = tree_map(lambda value: value[:, t], next_states)
+                    next_output, _ = self.encoder(next_obs, hidden)
+                    next_outputs.append(next_output)
 
             if t + 1 < num_steps:
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
                     hidden = self.actor.reset_hidden_states(hidden, rows=rows)
+
+        if encoder_recurrent:
+            features = torch.stack(outputs, 1).flatten(0, 1)
+            next_features = None
+            if encode_next:
+                next_features = torch.stack(next_outputs, 1).flatten(0, 1)
+            states = features.detach() if self.encoder_grad == "critic" else features
+            output = self.train_actor(states) if act else None
+            return output, features, next_features
 
         return tree_map(lambda *steps: torch.stack(steps, 1).flatten(0, 1), *outputs)
 
@@ -756,10 +881,14 @@ class StochasticLearner(BaseLearner):
             "critic_optimizer": self.critic_optimizer.state_dict(),
             "version": self.version,
         }
+        if self.encoder is not None:
+            ckpt["encoder"] = self._state_dict(self.encoder)
+        if self.encoder_optimizer is not None:
+            ckpt["encoder_optimizer"] = self.encoder_optimizer.state_dict()
         torch.save(ckpt, path)
 
         eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
-        torch.save(self._state_dict(self.actor), eval_path)
+        torch.save(self.get_weights(), eval_path)
 
     def load_checkpoint(self):
         """Load actor, critic and optimizer from checkpoint file."""
@@ -769,10 +898,14 @@ class StochasticLearner(BaseLearner):
         # Load actor and critic networks
         self.actor.load_state_dict(ckpt["actor"])
         self.critic.load_state_dict(ckpt["critic"])
+        if self.encoder is not None:
+            self.encoder.load_state_dict(ckpt["encoder"])
 
         # Load optimizer state
         self.actor_optimizer.load_state_dict(ckpt["actor_optimizer"])
         self.critic_optimizer.load_state_dict(ckpt["critic_optimizer"])
+        if self.encoder_optimizer is not None:
+            self.encoder_optimizer.load_state_dict(ckpt["encoder_optimizer"])
 
         # Load model version
         self.version = ckpt["version"]
@@ -785,6 +918,11 @@ class StochasticLearner(BaseLearner):
         state_dict = torch.load(path, map_location=self.device)
 
         # Load actor network
+        if self.encoder is not None:
+            encoder_weights = {}
+            for name in self.encoder.state_dict():
+                encoder_weights[name] = state_dict.pop(f"encoder.{name}")
+            self.encoder.load_state_dict(encoder_weights)
         self.actor.load_state_dict(state_dict)
 
         # Load model version
@@ -805,7 +943,10 @@ class SoftActorCriticLearner(BaseLearner):
         alpha: Initial temperature for all fields or a value per action field.
         target_entropy: Entropy targets by action field, inferred if omitted.
         actor_lr: Learning rate for the actor optimizer.
+        critic_lr: Learning rate for each critic optimizer.
         alpha_lr: Learning rate for the temperature optimizer.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Whether the actor, critic or both update the shared encoder.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
         rank: Distributed learner rank.
@@ -825,7 +966,10 @@ class SoftActorCriticLearner(BaseLearner):
         alpha: float | dict = 0.1,
         target_entropy: dict | None = None,
         actor_lr: float = 0.0003,
+        critic_lr: float = 0.0003,
         alpha_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         device: str = "cpu",
         seed: int | None = None,
         rank: int = 0,
@@ -847,6 +991,20 @@ class SoftActorCriticLearner(BaseLearner):
         self.gamma = gamma
         self.tau = tau
         self.action_spec = action_spec
+        self.encoder_grad = encoder_grad
+
+        # Initialize shared encoder
+        self.input_spec = self._init_encoder(
+            obs_spec,
+            network_kwargs,
+            actor_lr,
+            critic_lr,
+            encoder_lr,
+        )
+        self.target_encoder = None
+        if self.encoder is not None:
+            self.target_encoder = copy.deepcopy(self.encoder).to(self.device)
+            self.target_encoder.eval()
 
         # Initialize actor network
         actor_kwargs = network_kwargs["actor"].copy()
@@ -855,7 +1013,7 @@ class SoftActorCriticLearner(BaseLearner):
         log_std_max = actor_kwargs.pop("log_std_max", 2.0)
 
         actor = StochasticActorNetwork(
-            obs_spec=obs_spec,
+            input_spec=self.input_spec,
             action_spec=action_spec,
             layer_type=actor_layer_type,
             log_std_min=log_std_min,
@@ -865,6 +1023,9 @@ class SoftActorCriticLearner(BaseLearner):
         self.actor = actor.to(self.device)
         self.actor.train()
         self.train_actor = self._wrap_ddp(self.actor)
+
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        self.recurrent = self.actor.recurrent or encoder_recurrent
 
         # Initialize temperature
         temperatures = []
@@ -919,35 +1080,60 @@ class SoftActorCriticLearner(BaseLearner):
                 target_params.data.copy_(params)
 
     def get_weights(self):
-        """Export actor network weights."""
-        return self._state_dict(self.actor)
+        """Export actor and shared encoder weights for the policy."""
+        weights = self._state_dict(self.actor)
+        if self.encoder is not None:
+            for name, value in self._state_dict(self.encoder).items():
+                weights[f"encoder.{name}"] = value
+        return weights
 
     def _sequence_outputs(self, states, next_states, dones, initial_states):
-        """Return current and successor policy outputs in fragment order."""
+        """Return policy outputs and any shared features needed by the critics."""
 
         def to_network_layout(state):
             tensor = torch.tensor(state, device=self.device)
             return tensor.transpose(0, 1).contiguous()
 
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        train_network = self.train_encoder if encoder_recurrent else self.train_actor
+        network = self.encoder if encoder_recurrent else self.actor
         hidden = tree_map(to_network_layout, initial_states)
+        target = hidden
         outputs = []
         next_outputs = []
+        target_outputs = []
         for t in range(dones.size(1)):
             observations = tree_map(lambda value: value[:, t], states)
             next_obs = tree_map(lambda value: value[:, t], next_states)
-            output, hidden = self.train_actor(observations, hidden)
+            output, hidden = train_network(observations, hidden)
             outputs.append(output)
             with torch.no_grad():
-                next_output, _ = self.actor(next_obs, hidden)
+                next_output, _ = network(next_obs, hidden)
                 next_outputs.append(next_output)
+                if encoder_recurrent:
+                    _, target = self.target_encoder(observations, target)
+                    target_output, _ = self.target_encoder(next_obs, target)
+                    target_outputs.append(target_output)
 
             if t + 1 < dones.size(1):
                 rows = dones[:, t].nonzero().flatten()
                 if rows.numel():
                     hidden = self.actor.reset_hidden_states(hidden, rows)
+                    if encoder_recurrent:
+                        target = self.actor.reset_hidden_states(target, rows)
 
         def flatten_steps(*steps):
             return torch.stack(steps, dim=1).flatten(0, 1)
+
+        if encoder_recurrent:
+            features = flatten_steps(*outputs)
+            next_features = flatten_steps(*next_outputs)
+            target_features = flatten_steps(*target_outputs)
+            shared, actor_input, critic_input = self._detach_shared_features(features)
+            output = self.train_actor(actor_input)
+            with torch.no_grad():
+                next_output = self.actor(next_features)
+            return output, next_output, features, shared, critic_input, target_features
 
         outputs = tree_map(flatten_steps, *outputs)
         next_outputs = tree_map(flatten_steps, *next_outputs)
@@ -991,6 +1177,11 @@ class SoftActorCriticLearner(BaseLearner):
         state_dict = torch.load(path, map_location=self.device)
 
         # Load actor network
+        if self.encoder is not None:
+            encoder_weights = {}
+            for name in self.encoder.state_dict():
+                encoder_weights[name] = state_dict.pop(f"encoder.{name}")
+            self.encoder.load_state_dict(encoder_weights)
         self.actor.load_state_dict(state_dict)
 
         # Load model version

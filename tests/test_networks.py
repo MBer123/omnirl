@@ -61,7 +61,7 @@ class NetworkTest(unittest.TestCase):
         network_kwargs = {"mlp_hidden_dims": (16, 8)}
 
         feature_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "layer_type": "MLP",
             "network_kwargs": network_kwargs,
         }
@@ -79,6 +79,26 @@ class NetworkTest(unittest.TestCase):
         lstm.assert_called_once_with(6, lstm_hidden_dim=8)
         self.assertTrue(lstm_critic.recurrent)
 
+    def test_actor_and_critic_accept_encoded_features(self):
+        features = torch.randn(4, 6, requires_grad=True)
+        model_kwargs = {
+            "input_spec": 6,
+            "action_spec": self.continuous,
+            "layer_type": "MLP",
+            "network_kwargs": {"mlp_hidden_dims": (8,)},
+        }
+        actor = DeterministicActorNetwork(**model_kwargs)
+        critic = QCriticNetwork(**model_kwargs)
+        self.assertIsNone(actor.encoder)
+        self.assertIsNone(critic.encoder)
+
+        actions = actor(features)
+        values = critic(features, action=actions)
+        self.assertEqual(actions["action"].shape, (4, 2))
+        self.assertEqual(values.shape, (4, 1))
+        values.sum().backward()
+        self.assertIsNotNone(features.grad)
+
     def test_actor_network_arguments(self):
         obs_spec = {"state": {"shape": (6,)}}
         for actor_cls in (StochasticActorNetwork, DeterministicActorNetwork):
@@ -93,7 +113,7 @@ class NetworkTest(unittest.TestCase):
     def test_mlp_actor_outputs(self):
         states = {"state": torch.randn(4, 6)}
         feature_kwargs = {
-            "obs_spec": {"state": {"shape": (6,)}},
+            "input_spec": {"state": {"shape": (6,)}},
             "layer_type": "MLP",
             "network_kwargs": {"mlp_hidden_dims": (16, 8)},
         }
@@ -148,7 +168,7 @@ class NetworkTest(unittest.TestCase):
         states = {"state": torch.randn(4, 6)}
         actions = {"action": torch.randn(4, 2)}
         feature_kwargs = {
-            "obs_spec": {"state": {"shape": (6,)}},
+            "input_spec": {"state": {"shape": (6,)}},
             "layer_type": "MLP",
             "network_kwargs": {"mlp_hidden_dims": (16, 8)},
         }
@@ -309,7 +329,7 @@ class NetworkTest(unittest.TestCase):
             "force": {"type": "continuous", "shape": ()},
         }
         model_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "action_spec": action_spec,
             "layer_type": "MLP",
             "network_kwargs": {},
@@ -668,14 +688,14 @@ class NetworkTest(unittest.TestCase):
         obs_spec = {"state": {"shape": (6,)}}
         lstm = {"lstm_hidden_dim": 8, "lstm_num_layers": 2}
         feature_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "layer_type": "LSTM",
             "network_kwargs": lstm,
         }
         encoders = {"state": {"layer_type": "MLP", "mlp_hidden_dims": (4,)}}
         encoded_kwargs = {"network_kwargs": {**lstm, "encoders": encoders}}
         critic_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "action_spec": self.continuous,
             "layer_type": "MLP",
             "network_kwargs": {"encoders": {"layer_type": "LSTM", **lstm}},
@@ -689,7 +709,7 @@ class NetworkTest(unittest.TestCase):
             (StochasticActorNetwork, action_kwargs, (3, 2)),
             (StochasticActorNetwork, continuous_kwargs, (3, 2)),
             (DeterministicActorNetwork, continuous_kwargs, (3, 2)),
-            (ValueCriticNetwork, {"obs_spec": {"state": {"shape": (2, 6)}}}, (3, 1)),
+            (ValueCriticNetwork, {"input_spec": {"state": {"shape": (2, 6)}}}, (3, 1)),
             (ValueCriticNetwork, encoded_kwargs, (3, 1)),
             (QCriticNetwork, continuous_kwargs, (3, 1)),
             (QuantileCriticNetwork, continuous_quantiles, (3, 1, 5)),
@@ -745,7 +765,7 @@ class NetworkTest(unittest.TestCase):
 
         obs_spec = {"image": {"shape": state_dim}}
         actor_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "action_spec": self.continuous,
             "layer_type": "CNN",
             "network_kwargs": network_kwargs,
@@ -757,7 +777,7 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(log_stds.shape, (2, 2))
 
         value_critic_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "layer_type": "CNN",
             "network_kwargs": network_kwargs,
         }
@@ -766,7 +786,7 @@ class NetworkTest(unittest.TestCase):
 
         encoders = {"image": {"layer_type": "CNN", **network_kwargs}}
         q_critic_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "action_spec": self.continuous,
             "layer_type": "MLP",
             "network_kwargs": {"encoders": encoders},
@@ -796,7 +816,7 @@ class NetworkTest(unittest.TestCase):
         for network_cls, kwargs, mlp_shape, cnn_shape in network_cases:
             with self.subTest(network=network_cls.__name__, layer_type="MLP"):
                 mlp_kwargs = {
-                    "obs_spec": {"state": {"shape": (6,)}},
+                    "input_spec": {"state": {"shape": (6,)}},
                     "action_spec": self.discrete,
                     "layer_type": "MLP",
                     "network_kwargs": {"mlp_hidden_dims": (16, 8)},
@@ -811,7 +831,7 @@ class NetworkTest(unittest.TestCase):
 
             with self.subTest(network=network_cls.__name__, layer_type="CNN"):
                 cnn_kwargs = {
-                    "obs_spec": {"image": {"shape": (8, 8, 3)}},
+                    "input_spec": {"image": {"shape": (8, 8, 3)}},
                     "action_spec": self.discrete,
                     "layer_type": "CNN",
                     "network_kwargs": network_kwargs,
@@ -821,7 +841,7 @@ class NetworkTest(unittest.TestCase):
                 self.assertEqual(network({"image": cnn_states}).shape, cnn_shape)
 
         dueling_kwargs = {
-            "obs_spec": {"state": {"shape": (6,)}},
+            "input_spec": {"state": {"shape": (6,)}},
             "action_spec": self.discrete,
             "layer_type": "MLP",
             "network_kwargs": {"mlp_hidden_dims": (16, 8)},
@@ -867,7 +887,7 @@ class NetworkTest(unittest.TestCase):
             "impala_hidden_dims": (16, 8),
         }
         obs_spec = {"image": {"shape": state_dim}}
-        feature_kwargs = {"obs_spec": obs_spec, "network_kwargs": network_kwargs}
+        feature_kwargs = {"input_spec": obs_spec, "network_kwargs": network_kwargs}
         action_kwargs = {"action_spec": self.discrete}
         network_cases = (
             (StochasticActorNetwork, "IMPALA_CNN", action_kwargs, (2, 3)),
@@ -898,7 +918,7 @@ class NetworkTest(unittest.TestCase):
 
         obs_spec = {"image": {"shape": state_dim}}
         feature_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "layer_type": "RESNET",
             "network_kwargs": network_kwargs,
         }
@@ -914,7 +934,7 @@ class NetworkTest(unittest.TestCase):
 
         encoders = {"image": {"layer_type": "RESNET", **network_kwargs}}
         critic_kwargs = {
-            "obs_spec": obs_spec,
+            "input_spec": obs_spec,
             "action_spec": self.continuous,
             "layer_type": "MLP",
             "network_kwargs": {"encoders": encoders},
@@ -943,7 +963,7 @@ class NetworkTest(unittest.TestCase):
 
     def test_network_checkpoint_roundtrip(self):
         feature_kwargs = {
-            "obs_spec": {"state": {"shape": (4,)}},
+            "input_spec": {"state": {"shape": (4,)}},
             "layer_type": "MLP",
             "network_kwargs": {"mlp_hidden_dims": (8, 8)},
         }
@@ -953,14 +973,14 @@ class NetworkTest(unittest.TestCase):
         cnn = {"conv_layers": ((4, 3, 1, 0),), "conv_hidden_dims": (8,)}
         image_spec = {"image": {"shape": (8, 8, 3)}}
         cnn_kwargs = {
-            "obs_spec": image_spec,
+            "input_spec": image_spec,
             "layer_type": "CNN",
             "network_kwargs": cnn,
         }
         cnn_actor_kwargs = {**cnn_kwargs, "action_spec": discrete}
         cnn_deterministic_kwargs = {**cnn_kwargs, "action_spec": self.continuous}
         cnn_critic_kwargs = {
-            "obs_spec": image_spec,
+            "input_spec": image_spec,
             "action_spec": self.continuous,
             "layer_type": "MLP",
             "network_kwargs": {"encoders": {"image": {"layer_type": "CNN", **cnn}}},
