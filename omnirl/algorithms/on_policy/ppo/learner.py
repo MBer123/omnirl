@@ -27,6 +27,8 @@ class Learner(StochasticLearner):
         epsilon_clip: Clipping range used in the PPO surrogate objective.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
         target_kl: KL threshold for early stopping, or None to disable.
         device: Torch device to run the networks on.
@@ -52,6 +54,8 @@ class Learner(StochasticLearner):
         epsilon_clip: float = 0.1,
         actor_lr: float = 0.0003,
         critic_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         max_grad_norm: float = 0.5,
         target_kl: float | None = None,
         device: str = "cpu",
@@ -71,6 +75,8 @@ class Learner(StochasticLearner):
             vf_coef=vf_coef,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            encoder_lr=encoder_lr,
+            encoder_grad=encoder_grad,
             max_grad_norm=max_grad_norm,
             device=device,
             seed=seed,
@@ -95,11 +101,30 @@ class Learner(StochasticLearner):
         log_probs_tensor = torch.tensor(batch["log_probs"], device=self.device)
 
         B, T = rewards_tensor.shape
-        batch_shape = (B, T) if self.actor.recurrent else (B * T,)
+        batch_shape = (B, T) if self.recurrent else (B * T,)
         loss_scales = self._loss_scales(batch_shape[0], self.num_minibatches)
+
+        if not self.recurrent:
+            states = flat_states
+            for name, values in actions.items():
+                actions[name] = values.flatten(0, 1)
+
+        initial_states = batch.get("initial_hidden_states")
+        if initial_states is not None:
+            func = lambda state: torch.tensor(state, device=self.device)
+            initial_states = tree_map(func, initial_states)
+
+        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
 
         # Compute GAE
         with torch.no_grad():
+            if encoder_recurrent:
+                args = states, dones_tensor, initial_states, flat_next_states
+                _, flat_states, flat_next_states = self._actor_outputs(*args, act=False)
+            elif self.encoder is not None:
+                flat_states = self.encoder(flat_states)
+                flat_next_states = self.encoder(flat_next_states)
+
             state_values = self.critic(flat_states).squeeze(-1)
             next_state_values = self.critic(flat_next_states).squeeze(-1)
 
@@ -152,18 +177,9 @@ class Learner(StochasticLearner):
 
             explained_var = (1 - advantage_var / (return_var + 1e-8)).item()
 
-        if not self.actor.recurrent:
-            states = flat_states
-            for name, values in actions.items():
-                actions[name] = values.flatten(0, 1)
         log_probs_tensor = log_probs_tensor.reshape(batch_shape)
         advantages = advantages.reshape(batch_shape)
         returns = returns.reshape(batch_shape)
-
-        initial_states = batch.get("initial_hidden_states")
-        if initial_states is not None:
-            func = lambda state: torch.tensor(state, device=self.device)
-            initial_states = tree_map(func, initial_states)
 
         N = batch_shape[0]
         total_actor_loss = 0.0
@@ -186,17 +202,29 @@ class Learner(StochasticLearner):
                 mb_advantages = advantages[mb_idx].flatten()
                 mb_returns = returns[mb_idx].flatten()
 
-                if self.actor.recurrent:
+                actor_input = mb_states
+                if self.encoder is not None and not encoder_recurrent:
+                    actor_input = mb_states = self.train_encoder(mb_states)
+                    if self.encoder_grad == "critic":
+                        actor_input = mb_states.detach()
+
+                if self.recurrent:
                     mb_dones = dones_tensor[mb_idx]
                     mb_initial = None
                     if initial_states is not None:
                         mb_initial = tree_map(lambda s: s[mb_idx], initial_states)
-                    output = self._actor_outputs(mb_states, mb_dones, mb_initial)
-                    for fields in (mb_states, mb_actions):
-                        for name, values in fields.items():
-                            fields[name] = values.flatten(0, 1)
+                    output = self._actor_outputs(actor_input, mb_dones, mb_initial)
+                    if encoder_recurrent:
+                        output, mb_states, _ = output
+                    else:
+                        mb_states = tree_map(lambda x: x.flatten(0, 1), mb_states)
+                    for name, values in mb_actions.items():
+                        mb_actions[name] = values.flatten(0, 1)
                 else:
-                    output = self.train_actor(mb_states)
+                    output = self.train_actor(actor_input)
+
+                if self.encoder is not None and self.encoder_grad == "actor":
+                    mb_states = mb_states.detach()
                 new_state_values = self.train_critic(mb_states).view(-1)
 
                 results = self._evaluate_action(output, mb_actions)
@@ -242,11 +270,17 @@ class Learner(StochasticLearner):
 
                 self.actor_optimizer.zero_grad()
                 self.critic_optimizer.zero_grad()
+                if self.encoder_optimizer is not None:
+                    self.encoder_optimizer.zero_grad()
                 loss.backward(gradient=loss_scale)
                 nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
                 nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
                 self.actor_optimizer.step()
                 self.critic_optimizer.step()
+                if self.encoder_optimizer is not None:
+                    params = self.encoder.parameters()
+                    nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+                    self.encoder_optimizer.step()
 
             if early_stop:
                 break

@@ -23,6 +23,8 @@ class Learner(StochasticLearner):
         c_bar: Clipping threshold for trace coefficients in V-trace.
         actor_lr: Learning rate for the actor optimizer.
         critic_lr: Learning rate for the critic optimizer.
+        encoder_lr: Learning rate for the encoder optimizer.
+        encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -45,6 +47,8 @@ class Learner(StochasticLearner):
         c_bar: float = 1.0,
         actor_lr: float = 0.0003,
         critic_lr: float = 0.0003,
+        encoder_lr: float | None = None,
+        encoder_grad: str = "both",
         max_grad_norm: float = 0.5,
         device: str = "cpu",
         seed: int | None = None,
@@ -63,6 +67,8 @@ class Learner(StochasticLearner):
             vf_coef=vf_coef,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            encoder_lr=encoder_lr,
+            encoder_grad=encoder_grad,
             max_grad_norm=max_grad_norm,
             device=device,
             seed=seed,
@@ -90,7 +96,22 @@ class Learner(StochasticLearner):
         loss_scale = self._loss_scales(B * T)[0]
 
         initial_states = batch.get("initial_hidden_states")
-        output = self._actor_outputs(states, dones_tensor, initial_states)
+        if self.encoder is not None and not self.encoder.recurrent:
+            flat_states = self.train_encoder(flat_states)
+            states = flat_states.unflatten(0, (B, T))
+            if self.encoder_grad == "critic":
+                states = states.detach()
+            with torch.no_grad():
+                flat_next_states = self.encoder(flat_next_states)
+
+        actor_args = states, dones_tensor, initial_states, flat_next_states
+        output = self._actor_outputs(*actor_args)
+        if self.encoder is not None:
+            if self.encoder.recurrent:
+                output, flat_states, flat_next_states = output
+            if self.encoder_grad == "actor":
+                flat_states = flat_states.detach()
+
         results = self._evaluate_action(output, flat_actions)
         new_log_probs = results["log_probs"].view(B, T)
         dist_entropy = results["dist_entropy"].view(B, T)
@@ -147,11 +168,16 @@ class Learner(StochasticLearner):
 
         self.actor_optimizer.zero_grad()
         self.critic_optimizer.zero_grad()
+        if self.encoder_optimizer is not None:
+            self.encoder_optimizer.zero_grad()
         loss.backward(gradient=loss_scale)
         nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
         nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
         self.actor_optimizer.step()
         self.critic_optimizer.step()
+        if self.encoder_optimizer is not None:
+            nn.utils.clip_grad_norm_(self.encoder.parameters(), self.max_grad_norm)
+            self.encoder_optimizer.step()
 
         # Update model version
         self.version += 1
