@@ -1,10 +1,7 @@
 import ray
-import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import DQNLearner
-from omnirl.networks import QCriticNetwork
 
 
 @ray.remote
@@ -18,7 +15,7 @@ class Learner(DQNLearner):
         network_kwargs: Keyword arguments used to build the network.
         ckpt_dir: Directory path to save model checkpoints.
         gamma: Discount factor.
-        tau: Soft update coefficient for target network.
+        tau: Soft update coefficient for target networks.
         lr: Learning rate for the q net optimizer.
         max_grad_norm: Maximum gradient norm used for clipping.
         device: Torch device to run the networks on.
@@ -29,90 +26,18 @@ class Learner(DQNLearner):
         master_port: Master port used to initialize distributed training.
     """
 
-    def __init__(
-        self,
-        obs_spec: dict,
-        action_spec: dict,
-        network_kwargs: dict,
-        ckpt_dir: str = "checkpoints",
-        gamma: float = 0.99,
-        tau: float = 0.005,
-        lr: float = 0.0003,
-        max_grad_norm: float = 10.0,
-        device: str = "cpu",
-        seed: int | None = None,
-        rank: int = 0,
-        world_size: int = 1,
-        master_addr: str = "127.0.0.1",
-        master_port: int = 29500,
-    ):
-        super().__init__(
-            obs_spec=obs_spec,
-            action_spec=action_spec,
-            network_builder=QCriticNetwork,
-            network_kwargs=network_kwargs,
-            ckpt_dir=ckpt_dir,
-            gamma=gamma,
-            tau=tau,
-            lr=lr,
-            max_grad_norm=max_grad_norm,
-            device=device,
-            seed=seed,
-            rank=rank,
-            world_size=world_size,
-            master_addr=master_addr,
-            master_port=master_port,
-        )
-
     def learn(self, batch):
-        """Sample a batch from replay buffer and update the online network."""
-        tensors = self._prepare_batch(batch)
-        states, actions_tensor, rewards_tensor, next_states, terminals_tensor = tensors
+        """Update the online Q-network and softly track it with the target."""
+        states, actions, rewards, next_states, terminals = self._prepare_batch(batch)
+        values, next_values, _ = self._q_values(states, next_states, batch)
+        next_q = next_values.amax(dim=-1)
+        next_q[terminals] = 0.0
+        target = rewards + self.gamma * next_q
+        predicted = values.gather(-1, actions[..., None]).squeeze(-1)
 
-        batch_size = rewards_tensor.numel()
-        loss_scale = self._loss_scales(batch_size)[0]
+        loss = F.smooth_l1_loss(predicted, target)
+        batch_size = rewards.numel()
 
-        if self.q_eval.recurrent:
-            dones = torch.tensor(batch["dones"], device=self.device)
-            q_pred, next_values = self._sequence_q_values(
-                states=states,
-                next_states=next_states,
-                dones=dones,
-                initial_states=batch["initial_hidden_states"],
-                next_q_fn=self._target_q_values,
-            )
-        else:
-            with torch.no_grad():
-                next_values = self.q_target(next_states)
-            q_pred = self.train_q_eval(states)
-
-        with torch.no_grad():
-            # Compute target values using the target network
-            q_next_max = next_values.max(dim=-1).values
-            q_next_max[terminals_tensor] = 0.0
-            target = rewards_tensor + self.gamma * q_next_max
-
-        # Q(s, a) predicted by online network
-        q_pred = q_pred.gather(-1, actions_tensor[..., None]).squeeze(-1)
-
-        # Huber loss
-        loss = F.smooth_l1_loss(q_pred, target)
-
-        # Optimize the online network
-        self.optimizer.zero_grad()
-        loss.backward(gradient=loss_scale)
-        nn.utils.clip_grad_norm_(self.q_eval.parameters(), self.max_grad_norm)
-        self.optimizer.step()
-
-        # Soft update target network
-        self._update_network_parameters(self.q_eval, self.q_target)
-
-        # Update model version
-        self.version += 1
-
-        return {
-            "log": {"loss": loss.item()},
-            "memory": {},
-            "version": self.get_version(),
-            "trained_samples": int(batch_size),
-        }
+        self._optimize_q(loss, batch_size)
+        self._soft_update(self.q_eval, self.q_target)
+        return self._finish_update(batch_size, {"loss": loss.item()}, memory={})

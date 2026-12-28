@@ -13,27 +13,16 @@ class StochasticActorNetwork(Network):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete and continuous action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
-        log_std_min: Minimum value for log standard deviation.
-        log_std_max: Maximum value for log standard deviation.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        action_spec: dict,
-        layer_type: str,
-        network_kwargs: dict,
-        log_std_min: float = -20.0,
-        log_std_max: float = 2.0,
-    ):
-        super().__init__(input_spec, layer_type, network_kwargs)
+    def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
+        network_kwargs = network_kwargs.copy()
+        self.log_std_min = network_kwargs.pop("log_std_min", -20.0)
+        self.log_std_max = network_kwargs.pop("log_std_max", 2.0)
+        super().__init__(input_spec, network_kwargs)
 
-        # Initialize network configuration
         self.action_spec = action_spec
-        self.log_std_min = log_std_min
-        self.log_std_max = log_std_max
 
         # Initialize the actor head based on the action type
         head_dim = self.layers.output_dim
@@ -50,6 +39,7 @@ class StochasticActorNetwork(Network):
 
     def _forward_head(self, features):
         """Return logits or Gaussian parameters keyed by action name."""
+        bounds = (self.log_std_min, self.log_std_max)
         output = {}
         for name, head in self.heads.items():
             spec = self.action_spec[name]
@@ -62,11 +52,7 @@ class StochasticActorNetwork(Network):
                     shape = features.shape[:-1] + spec["shape"]
                     action_mean = action_mean.reshape(shape)
                     action_log_std = action_log_std.reshape(shape)
-                action_log_std = torch.clamp(
-                    action_log_std,
-                    min=self.log_std_min,
-                    max=self.log_std_max,
-                )
+                action_log_std = action_log_std.clamp(*bounds)
                 output[name] = {"mean": action_mean, "log_std": action_log_std}
         return output
 
@@ -78,18 +64,11 @@ class DeterministicActorNetwork(Network):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for continuous action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        action_spec: dict,
-        layer_type: str,
-        network_kwargs: dict,
-    ):
-        super().__init__(input_spec, layer_type, network_kwargs)
+    def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
+        super().__init__(input_spec, network_kwargs)
 
         self.action_spec = action_spec
 

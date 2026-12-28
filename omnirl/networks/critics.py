@@ -12,17 +12,11 @@ class ValueCriticNetwork(Network):
 
     Args:
         input_spec: Observation specification or encoded feature dimension.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        layer_type: str,
-        network_kwargs: dict,
-    ):
-        super().__init__(input_spec, layer_type, network_kwargs)
+    def __init__(self, input_spec: dict | int, network_kwargs: dict):
+        super().__init__(input_spec, network_kwargs)
 
         # Initialize the value head
         self.output = nn.Linear(self.layers.output_dim, 1)
@@ -39,17 +33,10 @@ class QCriticNetwork(Network):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete and continuous action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        action_spec: dict,
-        layer_type: str,
-        network_kwargs: dict,
-    ):
+    def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
         self.continuous_fields = {}
         self.continuous_dim = 0
         self.discrete_dim = 1
@@ -60,18 +47,18 @@ class QCriticNetwork(Network):
             else:
                 self.discrete_dim *= spec["n"]
 
-        super().__init__(input_spec, layer_type, network_kwargs)
+        super().__init__(input_spec, network_kwargs)
         self.action_spec = action_spec
 
         # Initialize the Q-network head
         self.head_dim = self.layers.output_dim
         self.output = self._build_output()
 
-    def _build_layers(self, input_dim, layer_type, network_kwargs):
+    def _build_layers(self, input_dim, layer_type, layer_kwargs):
         """Include continuous actions in the critic's input width."""
         if self.continuous_dim:
             input_dim += self.continuous_dim
-        return super()._build_layers(input_dim, layer_type, network_kwargs)
+        return super()._build_layers(input_dim, layer_type, layer_kwargs)
 
     def _build_output(self):
         """Initialize the Q-network head."""
@@ -81,7 +68,7 @@ class QCriticNetwork(Network):
         """Return Q-values along the joint discrete action axis."""
         return self.output(features)
 
-    def forward(self, state, hidden_states=None, *, action=None):
+    def forward(self, state, hidden_states=None, action=None):
         """Condition on continuous fields in action specification order."""
         state, hidden_states = self._encode(state, hidden_states)
         if not self.continuous_dim:
@@ -106,21 +93,13 @@ class QuantileCriticNetwork(QCriticNetwork):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete and continuous action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
-        num_quantiles: Number of quantiles.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        action_spec: dict,
-        layer_type: str,
-        network_kwargs: dict,
-        num_quantiles: int = 25,
-    ):
-        self.num_quantiles = num_quantiles
-        super().__init__(input_spec, action_spec, layer_type, network_kwargs)
+    def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
+        network_kwargs = network_kwargs.copy()
+        self.num_quantiles = network_kwargs.pop("num_quantiles", 25)
+        super().__init__(input_spec, action_spec, network_kwargs)
 
     def _build_output(self):
         """Initialize the quantile critic head."""
@@ -139,23 +118,18 @@ class DuelingQNetwork(QCriticNetwork):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
     def _build_output(self):
         """Initialize the value and advantage heads."""
-        state_value = nn.Sequential(
-            nn.Linear(self.head_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, 1),
-        )
-        advantage = nn.Sequential(
-            nn.Linear(self.head_dim, self.head_dim),
-            nn.ReLU(),
-            nn.Linear(self.head_dim, self.discrete_dim),
-        )
-        return nn.ModuleDict({"V": state_value, "A": advantage})
+
+        def build_head(output_dim):
+            hidden = nn.Linear(self.head_dim, self.head_dim)
+            output = nn.Linear(self.head_dim, output_dim)
+            return nn.Sequential(hidden, nn.ReLU(), output)
+
+        return nn.ModuleDict({"V": build_head(1), "A": build_head(self.discrete_dim)})
 
     def _forward_head(self, features):
         """Return Q-values for all actions given the input state."""
@@ -171,21 +145,13 @@ class CategoricalQNetwork(QCriticNetwork):
     Args:
         input_spec: Observation specification or encoded feature dimension.
         action_spec: Specifications for discrete action fields.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
-        num_atoms: Number of atoms for C51.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        action_spec: dict,
-        layer_type: str,
-        network_kwargs: dict,
-        num_atoms: int = 51,
-    ):
-        self.num_atoms = num_atoms
-        super().__init__(input_spec, action_spec, layer_type, network_kwargs)
+    def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
+        network_kwargs = network_kwargs.copy()
+        self.num_atoms = network_kwargs.pop("num_atoms", 51)
+        super().__init__(input_spec, action_spec, network_kwargs)
 
     def _build_output(self):
         """Initialize the distributional Q-network head."""

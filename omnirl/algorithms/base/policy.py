@@ -153,9 +153,11 @@ class DQNPolicy(EpsilonGreedyPolicy):
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
-        use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
-        device: Torch device to run the network on.
+        use_cuda_graph: Capture and replay the feedforward network on CUDA.
+        device: Torch device to run the networks on.
     """
+
+    network_type = QCriticNetwork
 
     def __init__(
         self,
@@ -173,14 +175,7 @@ class DQNPolicy(EpsilonGreedyPolicy):
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
 
         # Initialize online network
-        network_kwargs = network_kwargs.copy()
-        layer_type = network_kwargs.pop("layer_type")
-        q_net = QCriticNetwork(
-            input_spec=obs_spec,
-            action_spec=action_spec,
-            layer_type=layer_type,
-            network_kwargs=network_kwargs,
-        )
+        q_net = self.network_type(obs_spec, action_spec, network_kwargs)
         super().__init__(
             action_spec=action_spec,
             epsilon_start=epsilon_start,
@@ -199,6 +194,9 @@ class DQNPolicy(EpsilonGreedyPolicy):
 
     def set_weights(self, weights, version=None):
         """Load external network weights into the online Q-network."""
+        if self.device.type == "cuda":
+            device = self.device
+            weights = {k: v.to(device, non_blocking=True) for k, v in weights.items()}
         self.q_eval.load_state_dict(weights)
         if version is not None:
             self.version = version
@@ -214,7 +212,31 @@ class DQNPolicy(EpsilonGreedyPolicy):
         return {"env_action": env_action, "hidden_states": hidden_states}
 
 
-class DeterministicPolicy(BasePolicy):
+class ActorPolicy(BasePolicy):
+    """Share actor initialization, recurrent state and weight loading."""
+
+    def _init_actor(self, obs_spec, action_spec, network_kwargs, use_cuda_graph):
+        """Include a shared encoder in the policy's standalone actor."""
+        config = network_kwargs["actor"]
+        if network_kwargs.get("encoders"):
+            config = {**config, "encoders": network_kwargs["encoders"]}
+        actor = self.actor_type(obs_spec, action_spec, config)
+        self.actor = actor.to(self.device).eval()
+        self.version = -1
+        self._init_inference(self.actor, use_cuda_graph)
+
+    def reset_hidden_states(self, states, rows=None):
+        """Reset the actor's hidden states for all or selected batch entries."""
+        return self.actor.reset_hidden_states(states, rows=rows)
+
+    def set_weights(self, weights, version=None):
+        """Load external network weights into the actor network."""
+        self.actor.load_state_dict(weights)
+        if version is not None:
+            self.version = version
+
+
+class DeterministicPolicy(ActorPolicy):
     """
     Deterministic actor policy with Gaussian exploration noise.
 
@@ -224,9 +246,11 @@ class DeterministicPolicy(BasePolicy):
         network_kwargs: Keyword arguments used to build the actor network.
         action_noise: Standard deviation of Gaussian exploration noise.
         random_warmup: Whether fresh training uses random warm-up actions.
-        use_cuda_graph: Capture and replay the feedforward actor on CUDA.
-        device: Torch device to run the network on.
+        use_cuda_graph: Capture and replay the feedforward network on CUDA.
+        device: Torch device to run the networks on.
     """
+
+    actor_type = DeterministicActorNetwork
 
     def __init__(
         self,
@@ -245,34 +269,7 @@ class DeterministicPolicy(BasePolicy):
         self.action_noise = action_noise
         self.random_warmup = random_warmup
 
-        # Initialize online network
-        self.version = -1
-        actor_kwargs = network_kwargs["actor"].copy()
-        encoders = network_kwargs.get("encoders")
-        actor_kwargs["encoders"] = encoders or actor_kwargs.get("encoders")
-
-        layer_type = actor_kwargs.pop("layer_type")
-
-        actor = DeterministicActorNetwork(
-            input_spec=obs_spec,
-            action_spec=action_spec,
-            layer_type=layer_type,
-            network_kwargs=actor_kwargs,
-        )
-
-        self.actor = actor.to(self.device)
-        self.actor.eval()
-        self._init_inference(self.actor, use_cuda_graph)
-
-    def reset_hidden_states(self, states, rows=None):
-        """Reset the actor's hidden states for all or selected batch entries."""
-        return self.actor.reset_hidden_states(states, rows=rows)
-
-    def set_weights(self, weights, version=None):
-        """Load external network weights into the actor network."""
-        self.actor.load_state_dict(weights)
-        if version is not None:
-            self.version = version
+        self._init_actor(obs_spec, action_spec, network_kwargs, use_cuda_graph)
 
     @policy_inference
     def choose_action(self, observations, hidden_states=None):
@@ -315,7 +312,7 @@ class DeterministicPolicy(BasePolicy):
         }
 
 
-class StochasticPolicy(BasePolicy):
+class StochasticPolicy(ActorPolicy):
     """
     Stochastic actor policy that returns log probabilities with sampled actions.
 
@@ -323,9 +320,11 @@ class StochasticPolicy(BasePolicy):
         obs_spec: Shape and data type of each observation field.
         action_spec: Specifications for discrete and continuous action fields.
         network_kwargs: Keyword arguments used to build the actor network.
-        use_cuda_graph: Capture and replay the feedforward actor on CUDA.
-        device: Torch device to run the network on.
+        use_cuda_graph: Capture and replay the feedforward network on CUDA.
+        device: Torch device to run the networks on.
     """
+
+    actor_type = StochasticActorNetwork
 
     def __init__(
         self,
@@ -338,44 +337,12 @@ class StochasticPolicy(BasePolicy):
         # Initialize device
         self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
 
-        # Initialize actor network
-        self.version = -1
-        actor_kwargs = network_kwargs["actor"].copy()
-        encoders = network_kwargs.get("encoders")
-        actor_kwargs["encoders"] = encoders or actor_kwargs.get("encoders")
-
-        layer_type = actor_kwargs.pop("layer_type")
-        log_std_min = actor_kwargs.pop("log_std_min", -20.0)
-        log_std_max = actor_kwargs.pop("log_std_max", 2.0)
-
-        actor = StochasticActorNetwork(
-            input_spec=obs_spec,
-            action_spec=action_spec,
-            layer_type=layer_type,
-            log_std_min=log_std_min,
-            log_std_max=log_std_max,
-            network_kwargs=actor_kwargs,
-        )
-
-        self.actor = actor.to(self.device)
-        self.actor.eval()
-        self._init_inference(self.actor, use_cuda_graph)
-
-    def reset_hidden_states(self, states, rows=None):
-        """Reset the actor's hidden states for all or selected batch entries."""
-        return self.actor.reset_hidden_states(states, rows=rows)
-
-    def set_weights(self, weights, version=None):
-        """Load external network weights into the actor network."""
-        self.actor.load_state_dict(weights)
-        if version is not None:
-            self.version = version
+        self._init_actor(obs_spec, action_spec, network_kwargs, use_cuda_graph)
 
     @staticmethod
     def _sample_discrete(logits):
         """Sample each categorical row and retain the normalized log probabilities."""
         logits = logits - logits.logsumexp(dim=-1, keepdim=True)
-
         probs = logits.softmax(dim=-1).reshape(-1, logits.shape[-1])
         indices = torch.multinomial(probs, 1, replacement=True)
         return indices.reshape(logits.shape[:-1]), logits
@@ -432,17 +399,82 @@ class StochasticPolicy(BasePolicy):
 
             log_probs.append(log_prob)
 
-        if len(log_probs) == 1:
-            log_prob = log_probs[0]
-        elif len(log_probs) == 2:
-            log_prob = log_probs[0] + log_probs[1]
-        else:
-            log_prob = torch.stack(log_probs).sum(dim=0)
-        log_prob = log_prob.cpu().numpy()
-        extra_data = {"log_probs": log_prob}
+        joint_log_prob = sum(log_probs[1:], log_probs[0])
+        extra_data = {"log_probs": joint_log_prob.cpu().numpy()}
         return {
             "action": action,
             "env_action": env_action,
             "hidden_states": hidden_states,
             "extra_data": extra_data,
+        }
+
+
+class SoftActorCriticPolicy(StochasticPolicy):
+    """
+    Shared exploration and inference policy for SAC and TQC.
+
+    Args:
+        obs_spec: Shape and data type of each observation field.
+        action_spec: Specifications for discrete and continuous action fields.
+        network_kwargs: Keyword arguments used to build the actor network.
+        random_warmup: Whether fresh training uses random warm-up actions.
+        use_cuda_graph: Capture and replay the feedforward network on CUDA.
+        device: Torch device to run the networks on.
+    """
+
+    def __init__(
+        self,
+        obs_spec: dict,
+        action_spec: dict,
+        network_kwargs: dict,
+        random_warmup: bool = True,
+        use_cuda_graph: bool = False,
+        device: str = "cpu",
+    ):
+        super().__init__(
+            obs_spec=obs_spec,
+            action_spec=action_spec,
+            network_kwargs=network_kwargs,
+            use_cuda_graph=use_cuda_graph,
+            device=device,
+        )
+
+        # Initialize parameters
+        self.random_warmup = random_warmup
+
+    @policy_inference
+    def sample_action(self, observations, hidden_states=None):
+        """Sample stochastic actions for a batch of observations."""
+        warmup = self.random_warmup and self.version == 0
+        if self.recurrent or not warmup:
+            output, hidden_states = self._forward(observations, hidden_states)
+
+        batch_size = len(next(iter(observations.values())))
+        action = {}
+        env_action = {}
+        for name, spec in self.action_spec.items():
+            if spec["type"] == "continuous":
+                if warmup:
+                    shape = (batch_size, *spec["shape"])
+                    value = torch.empty(shape, device=self.device).uniform_(-1, 1)
+                else:
+                    sample, _ = self._sample_normal(output[name])
+                    value = torch.tanh(sample)
+
+                scaled = value * self.action_scale[name] + self.action_bias[name]
+                action[name] = value.cpu().numpy()
+                env_action[name] = scaled.cpu().numpy()
+            else:
+                if warmup:
+                    value = torch.randint(spec["n"], (batch_size,))
+                else:
+                    value, _ = self._sample_discrete(output[name]["logits"])
+                action[name] = value.cpu().numpy()
+                env_action[name] = action[name]
+
+        return {
+            "action": action,
+            "env_action": env_action,
+            "hidden_states": hidden_states,
+            "extra_data": {},
         }

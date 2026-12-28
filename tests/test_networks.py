@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from omnirl.algorithms.off_policy import ddpg, dqn, impala, sac, tqc
+from omnirl.algorithms.base import BaseLearner
+from omnirl.algorithms.off_policy import c51_dqn, ddpg, dqn, impala, qr_dqn, sac, tqc
 from omnirl.algorithms.on_policy import ppo
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.gymnasium import CollectionLoop
@@ -55,40 +56,33 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(resnet(torch.randn(2, 32, 32, 3)).shape, (2, 32))
         self.assertEqual(resnet.output_dim, 32)
 
-    def test_explicit_layer_type_and_network_kwargs(self):
+    def test_feature_options_reach_selected_layer(self):
+        """Reuse the same feature configuration across actors and critics."""
         obs_spec = {"state": {"shape": (6,)}}
         states = {"state": torch.randn(4, 6)}
-        network_kwargs = {"mlp_hidden_dims": (16, 8)}
+        config = {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)}
+        actor = StochasticActorNetwork(obs_spec, self.discrete, config)
+        critic = ValueCriticNetwork(obs_spec, config)
 
-        feature_kwargs = {
-            "input_spec": obs_spec,
-            "layer_type": "MLP",
-            "network_kwargs": network_kwargs,
-        }
-        actor = StochasticActorNetwork(action_spec=self.discrete, **feature_kwargs)
-        critic = ValueCriticNetwork(**feature_kwargs)
-
+        self.assertEqual(config, {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)})
+        self.assertEqual(actor.layers.output_dim, 8)
+        self.assertEqual(critic.layers.output_dim, 8)
         self.assertFalse(critic.recurrent)
         self.assertEqual(actor(states)["action"]["logits"].shape, (4, 3))
         self.assertEqual(critic(states).shape, (4, 1))
 
         lstm = Mock(wraps=Encoder.layer_types["LSTM"])
         with patch.dict(Encoder.layer_types, RECURRENT=lstm):
-            lstm_kwargs = {"lstm_hidden_dim": 8}
-            lstm_critic = ValueCriticNetwork(obs_spec, "RECURRENT", lstm_kwargs)
+            recurrent = {"layer_type": "RECURRENT", "lstm_hidden_dim": 8}
+            lstm_critic = ValueCriticNetwork(obs_spec, recurrent)
         lstm.assert_called_once_with(6, lstm_hidden_dim=8)
         self.assertTrue(lstm_critic.recurrent)
 
     def test_actor_and_critic_accept_encoded_features(self):
         features = torch.randn(4, 6, requires_grad=True)
-        model_kwargs = {
-            "input_spec": 6,
-            "action_spec": self.continuous,
-            "layer_type": "MLP",
-            "network_kwargs": {"mlp_hidden_dims": (8,)},
-        }
-        actor = DeterministicActorNetwork(**model_kwargs)
-        critic = QCriticNetwork(**model_kwargs)
+        config = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
+        actor = DeterministicActorNetwork(6, self.continuous, config)
+        critic = QCriticNetwork(6, self.continuous, config)
         self.assertIsNone(actor.encoder)
         self.assertIsNone(critic.encoder)
 
@@ -104,31 +98,26 @@ class NetworkTest(unittest.TestCase):
         for actor_cls in (StochasticActorNetwork, DeterministicActorNetwork):
             with self.subTest(actor=actor_cls.__name__):
                 with self.assertRaisesRegex(TypeError, "network_kwargs"):
-                    actor_cls(obs_spec, self.continuous, "MLP")
+                    actor_cls(obs_spec, self.continuous)
+                with self.assertRaisesRegex(KeyError, "layer_type"):
+                    actor_cls(obs_spec, self.continuous, {})
 
-        actor = StochasticActorNetwork(obs_spec, self.continuous, "MLP", {})
+        actor = StochasticActorNetwork(obs_spec, self.continuous, {"layer_type": "MLP"})
         self.assertEqual(actor.log_std_min, -20.0)
         self.assertEqual(actor.log_std_max, 2.0)
 
     def test_mlp_actor_outputs(self):
         states = {"state": torch.randn(4, 6)}
-        feature_kwargs = {
-            "input_spec": {"state": {"shape": (6,)}},
-            "layer_type": "MLP",
-            "network_kwargs": {"mlp_hidden_dims": (16, 8)},
-        }
-        discrete_actor_kwargs = {**feature_kwargs, "action_spec": self.discrete}
-        discrete_actor = StochasticActorNetwork(**discrete_actor_kwargs)
+        obs_spec = {"state": {"shape": (6,)}}
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)}
+        discrete_actor = StochasticActorNetwork(obs_spec, self.discrete, mlp)
         self.assertIsInstance(discrete_actor, Network)
         self.assertEqual(discrete_actor(states)["action"]["logits"].shape, (4, 3))
 
-        continuous_kwargs = {**feature_kwargs, "action_spec": self.continuous}
-        continuous_actor_kwargs = {
-            **continuous_kwargs,
-            "log_std_min": -1.0,
-            "log_std_max": 0.5,
-        }
-        continuous_actor = StochasticActorNetwork(**continuous_actor_kwargs)
+        config = {**mlp, "log_std_min": -1.0, "log_std_max": 0.5}
+        continuous_actor = StochasticActorNetwork(obs_spec, self.continuous, config)
+        self.assertEqual(config["log_std_min"], -1.0)
+        self.assertEqual(config["log_std_max"], 0.5)
         params = continuous_actor(states)["action"]
         means, log_stds = params["mean"], params["log_std"]
         self.assertEqual(means.shape, (4, 2))
@@ -136,7 +125,7 @@ class NetworkTest(unittest.TestCase):
         self.assertTrue(torch.all(log_stds >= -1.0))
         self.assertTrue(torch.all(log_stds <= 0.5))
 
-        deterministic_actor = DeterministicActorNetwork(**continuous_kwargs)
+        deterministic_actor = DeterministicActorNetwork(obs_spec, self.continuous, mlp)
         self.assertIsInstance(deterministic_actor, Network)
         actions = deterministic_actor(states)["action"]
         self.assertEqual(actions.shape, (4, 2))
@@ -146,7 +135,9 @@ class NetworkTest(unittest.TestCase):
     def test_critic_network_arguments(self):
         obs_spec = {"state": {"shape": (6,)}}
         with self.assertRaisesRegex(TypeError, "network_kwargs"):
-            ValueCriticNetwork(obs_spec, "MLP")
+            ValueCriticNetwork(obs_spec)
+        with self.assertRaisesRegex(KeyError, "layer_type"):
+            ValueCriticNetwork(obs_spec, {})
 
         critic_classes = (
             QCriticNetwork,
@@ -157,41 +148,52 @@ class NetworkTest(unittest.TestCase):
         for critic_cls in critic_classes:
             with self.subTest(critic=critic_cls.__name__):
                 with self.assertRaisesRegex(TypeError, "network_kwargs"):
-                    critic_cls(obs_spec, self.discrete, "MLP")
+                    critic_cls(obs_spec, self.discrete)
+                with self.assertRaisesRegex(KeyError, "layer_type"):
+                    critic_cls(obs_spec, self.discrete, {})
 
-        quantiles = QuantileCriticNetwork(obs_spec, self.discrete, "MLP", {})
-        categorical = CategoricalQNetwork(obs_spec, self.discrete, "MLP", {})
+        config = {"layer_type": "MLP"}
+        quantiles = QuantileCriticNetwork(obs_spec, self.discrete, config)
+        categorical = CategoricalQNetwork(obs_spec, self.discrete, config)
         self.assertEqual(quantiles.num_quantiles, 25)
         self.assertEqual(categorical.num_atoms, 51)
+
+    def test_distributional_policy_output_width(self):
+        """Set the output width without modifying the shared network config."""
+        obs_spec = {"state": {"shape": (6,)}}
+        states = {"state": torch.randn(4, 6)}
+        config = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
+        cases = ((c51_dqn, "num_atoms", 5), (qr_dqn, "num_quantiles", 7))
+        for agent, name, size in cases:
+            with self.subTest(agent=agent.__name__):
+                options = {name: size}
+                policy = agent.Policy(obs_spec, self.discrete, config, **options)
+                self.assertEqual(policy.q_eval(states).shape, (4, 3, size))
+                self.assertNotIn(name, config)
 
     def test_mlp_critic_outputs(self):
         states = {"state": torch.randn(4, 6)}
         actions = {"action": torch.randn(4, 2)}
-        feature_kwargs = {
-            "input_spec": {"state": {"shape": (6,)}},
-            "layer_type": "MLP",
-            "network_kwargs": {"mlp_hidden_dims": (16, 8)},
-        }
-        value_critic = ValueCriticNetwork(**feature_kwargs)
+        obs_spec = {"state": {"shape": (6,)}}
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)}
+        value_critic = ValueCriticNetwork(obs_spec, mlp)
         self.assertIsInstance(value_critic, Network)
         self.assertEqual(value_critic(states).shape, (4, 1))
 
-        continuous_q_kwargs = {**feature_kwargs, "action_spec": self.continuous}
-        continuous_q_critic = QCriticNetwork(**continuous_q_kwargs)
+        continuous_q_critic = QCriticNetwork(obs_spec, self.continuous, mlp)
         self.assertIsInstance(continuous_q_critic, Network)
         self.assertEqual(continuous_q_critic(states, action=actions).shape, (4, 1))
 
-        discrete_q_kwargs = {**feature_kwargs, "action_spec": self.discrete}
-        discrete_q_critic = QCriticNetwork(**discrete_q_kwargs)
+        discrete_q_critic = QCriticNetwork(obs_spec, self.discrete, mlp)
         self.assertEqual(discrete_q_critic(states).shape, (4, 3))
 
-        quantile_critic_kwargs = {**continuous_q_kwargs, "num_quantiles": 7}
-        quantile_critic = QuantileCriticNetwork(**quantile_critic_kwargs)
+        config = {**mlp, "num_quantiles": 7}
+        quantile_critic = QuantileCriticNetwork(obs_spec, self.continuous, config)
         self.assertEqual(quantile_critic(states, action=actions).shape, (4, 1, 7))
 
     def test_cuda_graph_inference_on_cpu(self):
         obs_spec = {"state": {"shape": (4,)}}
-        model = ValueCriticNetwork(obs_spec, "MLP", {}).eval()
+        model = ValueCriticNetwork(obs_spec, {"layer_type": "MLP"}).eval()
         inference = CUDAGraphInference(model)
         state = {"state": torch.randn(2, 4)}
 
@@ -203,8 +205,8 @@ class NetworkTest(unittest.TestCase):
     def test_cuda_graph_replays_dict_observations(self):
         obs_spec = {"position": {"shape": (3,)}, "speed": {"shape": (2,)}}
         fields = {"position": None, "speed": None}
-        settings = {"layer_type": "MLP", "network_kwargs": {"encoders": fields}}
-        actor = StochasticActorNetwork(obs_spec, self.discrete, **settings)
+        config = {"layer_type": "MLP", "encoders": fields}
+        actor = StochasticActorNetwork(obs_spec, self.discrete, config)
         model = actor.cuda().eval()
         inference = CUDAGraphInference(model)
         state = {
@@ -236,6 +238,32 @@ class NetworkTest(unittest.TestCase):
         torch.testing.assert_close(inference(smaller), model(smaller))
         self.assertIs(inference.graph, graph)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "Weight transfer requires CUDA")
+    @torch.no_grad()
+    def test_dqn_cuda_graph_uses_updated_weights(self):
+        """Load a CPU snapshot without replacing the parameters used by the graph."""
+        obs_spec = {"state": {"shape": (4,)}}
+        network = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
+        kwargs = {"device": "gpu", "use_cuda_graph": True}
+        policy = dqn.Policy(obs_spec, self.discrete, network, **kwargs)
+        states = {"state": np.zeros((2, 4), dtype=np.float32)}
+        for parameter in policy.q_eval.parameters():
+            parameter.zero_()
+        first = policy.choose_action(states)["env_action"]
+        np.testing.assert_array_equal(first["action"], [0, 0])
+        graph = policy.inference.graph
+        self.assertIsNotNone(graph)
+
+        bias = policy.q_eval.output.bias
+        bias[2] = 1
+        weights = BaseLearner._state_dict(policy.q_eval)
+        self.assertTrue(all(v.is_cpu for v in weights.values()))
+        bias.zero_()
+        policy.set_weights(weights, version=1)
+        updated = policy.choose_action(states)["env_action"]
+        np.testing.assert_array_equal(updated["action"], [2, 2])
+        self.assertIs(policy.inference.graph, graph)
+
     def test_single_observation_allows_implicit_selection(self):
         obs_spec = {"position": {"shape": (3,)}}
         states = {"position": torch.randn(5, 3)}
@@ -255,7 +283,7 @@ class NetworkTest(unittest.TestCase):
             "position": {"shape": (3,)},
         }
         with self.assertRaises(ValueError):
-            ValueCriticNetwork(obs_spec, "MLP", {})
+            ValueCriticNetwork(obs_spec, {"layer_type": "MLP"})
         with self.assertRaises(ValueError):
             Encoder(obs_spec, {"layer_type": "LSTM", "lstm_hidden_dim": 8})
 
@@ -285,7 +313,8 @@ class NetworkTest(unittest.TestCase):
         }
         full = torch.cat([states[name] for name in obs_spec], dim=-1)
         all_fields = {"position": None, "speed": None, "velocity": None}
-        critic = ValueCriticNetwork(obs_spec, "MLP", {"encoders": all_fields})
+        config = {"layer_type": "MLP", "encoders": all_fields}
+        critic = ValueCriticNetwork(obs_spec, config)
         self.assertFalse(critic.recurrent)
         expected = critic.output(critic.layers(full))
         torch.testing.assert_close(critic(states), expected)
@@ -328,13 +357,8 @@ class NetworkTest(unittest.TestCase):
             "attack": {"type": "discrete", "n": 2},
             "force": {"type": "continuous", "shape": ()},
         }
-        model_kwargs = {
-            "input_spec": obs_spec,
-            "action_spec": action_spec,
-            "layer_type": "MLP",
-            "network_kwargs": {},
-        }
-        actor = StochasticActorNetwork(**model_kwargs)
+        mlp = {"layer_type": "MLP"}
+        actor = StochasticActorNetwork(obs_spec, action_spec, mlp)
         params = actor(states)
         self.assertEqual(params["turn"]["logits"].shape, (5, 3))
         self.assertEqual(params["attack"]["logits"].shape, (5, 2))
@@ -343,7 +367,7 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(params["force"][key].shape, (5,))
 
         actions = {"force": torch.randn(5), "move": torch.randn(5, 2, 3)}
-        critic = QCriticNetwork(**model_kwargs)
+        critic = QCriticNetwork(obs_spec, action_spec, mlp)
         self.assertEqual(critic.continuous_fields, {"move": 2, "force": 0})
         move = actions["move"].flatten(1)
         inputs = [states["state"], move, actions["force"][:, None]]
@@ -352,7 +376,8 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(values.shape, (5, 6))
         torch.testing.assert_close(values, expected)
 
-        quantiles = QuantileCriticNetwork(**model_kwargs, num_quantiles=7)
+        config = {**mlp, "num_quantiles": 7}
+        quantiles = QuantileCriticNetwork(obs_spec, action_spec, config)
         self.assertEqual(quantiles(states, action=actions).shape, (5, 6, 7))
 
     def test_q_critics_append_actions_after_observation_encoding(self):
@@ -365,11 +390,11 @@ class NetworkTest(unittest.TestCase):
             "layer_type": "MLP",
             "mlp_hidden_dims": (8,),
         }
-        network_kwargs = {"encoders": encoders, "mlp_hidden_dims": (16,)}
+        config = {"layer_type": "MLP", "encoders": encoders, "mlp_hidden_dims": (16,)}
 
         for network_cls in (QCriticNetwork, QuantileCriticNetwork):
             with self.subTest(network=network_cls.__name__):
-                critic = network_cls(obs_spec, self.continuous, "MLP", network_kwargs)
+                critic = network_cls(obs_spec, self.continuous, config)
                 encoded = critic.encoder(states)
                 joint = torch.cat([encoded, actions["action"]], dim=-1)
                 self.assertEqual(critic.layers[0].in_features, 10)
@@ -686,44 +711,35 @@ class NetworkTest(unittest.TestCase):
         states = torch.randn(3, 2, 6)
         actions = torch.randn(3, 2, 2)
         obs_spec = {"state": {"shape": (6,)}}
-        lstm = {"lstm_hidden_dim": 8, "lstm_num_layers": 2}
-        feature_kwargs = {
-            "input_spec": obs_spec,
-            "layer_type": "LSTM",
-            "network_kwargs": lstm,
-        }
+        lstm = {"layer_type": "LSTM", "lstm_hidden_dim": 8, "lstm_num_layers": 2}
+        sequence_spec = {"state": {"shape": (2, 6)}}
         encoders = {"state": {"layer_type": "MLP", "mlp_hidden_dims": (4,)}}
-        encoded_kwargs = {"network_kwargs": {**lstm, "encoders": encoders}}
-        critic_kwargs = {
-            "input_spec": obs_spec,
-            "action_spec": self.continuous,
-            "layer_type": "MLP",
-            "network_kwargs": {"encoders": {"layer_type": "LSTM", **lstm}},
-        }
-        action_kwargs = {"action_spec": {"action": {"type": "discrete", "n": 2}}}
-        continuous_kwargs = {"action_spec": self.continuous}
-        quantile_kwargs = {**action_kwargs, "num_quantiles": 5}
-        continuous_quantiles = {**continuous_kwargs, "num_quantiles": 5}
-        categorical_kwargs = {**action_kwargs, "num_atoms": 7}
+        encoded = {**lstm, "encoders": encoders}
+        critic = {"layer_type": "MLP", "encoders": lstm}
+        discrete = {"action": {"type": "discrete", "n": 2}}
+        discrete_args = (obs_spec, discrete)
+        continuous_args = (obs_spec, self.continuous)
+        quantiles = {**lstm, "num_quantiles": 5}
+        critic_quantiles = {**critic, "num_quantiles": 5}
+        categorical = {**lstm, "num_atoms": 7}
         network_cases = (
-            (StochasticActorNetwork, action_kwargs, (3, 2)),
-            (StochasticActorNetwork, continuous_kwargs, (3, 2)),
-            (DeterministicActorNetwork, continuous_kwargs, (3, 2)),
-            (ValueCriticNetwork, {"input_spec": {"state": {"shape": (2, 6)}}}, (3, 1)),
-            (ValueCriticNetwork, encoded_kwargs, (3, 1)),
-            (QCriticNetwork, continuous_kwargs, (3, 1)),
-            (QuantileCriticNetwork, continuous_quantiles, (3, 1, 5)),
-            (QCriticNetwork, critic_kwargs, (3, 1)),
-            (QuantileCriticNetwork, {**critic_kwargs, "num_quantiles": 5}, (3, 1, 5)),
-            (QCriticNetwork, action_kwargs, (3, 2)),
-            (DuelingQNetwork, action_kwargs, (3, 2)),
-            (CategoricalQNetwork, categorical_kwargs, (3, 2, 7)),
-            (QuantileCriticNetwork, quantile_kwargs, (3, 2, 5)),
+            (StochasticActorNetwork, discrete_args, lstm, (3, 2)),
+            (StochasticActorNetwork, continuous_args, lstm, (3, 2)),
+            (DeterministicActorNetwork, continuous_args, lstm, (3, 2)),
+            (ValueCriticNetwork, (sequence_spec,), lstm, (3, 1)),
+            (ValueCriticNetwork, (obs_spec,), encoded, (3, 1)),
+            (QCriticNetwork, continuous_args, lstm, (3, 1)),
+            (QuantileCriticNetwork, continuous_args, quantiles, (3, 1, 5)),
+            (QCriticNetwork, continuous_args, critic, (3, 1)),
+            (QuantileCriticNetwork, continuous_args, critic_quantiles, (3, 1, 5)),
+            (QCriticNetwork, discrete_args, lstm, (3, 2)),
+            (DuelingQNetwork, discrete_args, lstm, (3, 2)),
+            (CategoricalQNetwork, discrete_args, categorical, (3, 2, 7)),
+            (QuantileCriticNetwork, discrete_args, quantiles, (3, 2, 5)),
         )
-        for network_cls, kwargs, shape in network_cases:
-            with self.subTest(network=network_cls.__name__, kwargs=kwargs):
-                model_kwargs = {**feature_kwargs, **kwargs}
-                network = network_cls(**model_kwargs)
+        for network_cls, args, config, shape in network_cases:
+            with self.subTest(network=network_cls.__name__, args=args, config=config):
+                network = network_cls(*args, config)
                 self.assertTrue(network.recurrent)
                 sequence = first_args = last_args = {}
                 if isinstance(network, QCriticNetwork) and network.continuous_dim:
@@ -758,50 +774,38 @@ class NetworkTest(unittest.TestCase):
         state_dim = (8, 8, 3)
         states = {"image": torch.randn(2, *state_dim)}
         actions = {"action": torch.randn(2, 2)}
-        network_kwargs = {
+        cnn = {
+            "layer_type": "CNN",
             "conv_layers": ((4, 3, 1, 0),),
             "conv_hidden_dims": (8,),
         }
 
         obs_spec = {"image": {"shape": state_dim}}
-        actor_kwargs = {
-            "input_spec": obs_spec,
-            "action_spec": self.continuous,
-            "layer_type": "CNN",
-            "network_kwargs": network_kwargs,
-        }
-        actor = StochasticActorNetwork(**actor_kwargs)
+        actor = StochasticActorNetwork(obs_spec, self.continuous, cnn)
         params = actor(states)["action"]
         means, log_stds = params["mean"], params["log_std"]
         self.assertEqual(means.shape, (2, 2))
         self.assertEqual(log_stds.shape, (2, 2))
 
-        value_critic_kwargs = {
-            "input_spec": obs_spec,
-            "layer_type": "CNN",
-            "network_kwargs": network_kwargs,
-        }
-        value_critic = ValueCriticNetwork(**value_critic_kwargs)
+        value_critic = ValueCriticNetwork(obs_spec, cnn)
         self.assertEqual(value_critic(states).shape, (2, 1))
 
-        encoders = {"image": {"layer_type": "CNN", **network_kwargs}}
-        q_critic_kwargs = {
-            "input_spec": obs_spec,
-            "action_spec": self.continuous,
-            "layer_type": "MLP",
-            "network_kwargs": {"encoders": encoders},
-        }
-        q_critic = QCriticNetwork(**q_critic_kwargs)
+        config = {"layer_type": "MLP", "encoders": {"image": cnn}}
+        q_critic = QCriticNetwork(obs_spec, self.continuous, config)
         self.assertEqual(q_critic(states, action=actions).shape, (2, 1))
 
-        quantile_critic_kwargs = {**q_critic_kwargs, "num_quantiles": 5}
-        quantile_critic = QuantileCriticNetwork(**quantile_critic_kwargs)
+        quantiles = {**config, "num_quantiles": 5}
+        quantile_critic = QuantileCriticNetwork(obs_spec, self.continuous, quantiles)
         self.assertEqual(quantile_critic(states, action=actions).shape, (2, 1, 5))
 
     def test_q_network_outputs(self):
         mlp_states = torch.randn(4, 6)
         cnn_states = torch.randn(2, 8, 8, 3)
-        network_kwargs = {
+        state_spec = {"state": {"shape": (6,)}}
+        image_spec = {"image": {"shape": (8, 8, 3)}}
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)}
+        cnn = {
+            "layer_type": "CNN",
             "conv_layers": ((4, 3, 1, 0),),
             "conv_hidden_dims": (8,),
         }
@@ -813,40 +817,23 @@ class NetworkTest(unittest.TestCase):
             (QuantileCriticNetwork, {"num_quantiles": 7}, (4, 3, 7), (2, 3, 7)),
         )
 
-        for network_cls, kwargs, mlp_shape, cnn_shape in network_cases:
+        for network_cls, options, mlp_shape, cnn_shape in network_cases:
             with self.subTest(network=network_cls.__name__, layer_type="MLP"):
-                mlp_kwargs = {
-                    "input_spec": {"state": {"shape": (6,)}},
-                    "action_spec": self.discrete,
-                    "layer_type": "MLP",
-                    "network_kwargs": {"mlp_hidden_dims": (16, 8)},
-                    **kwargs,
-                }
                 with patch("omnirl.networks.critics.nn", wraps=torch.nn) as layers:
-                    network = network_cls(**mlp_kwargs)
+                    config = {**mlp, **options}
+                    network = network_cls(state_spec, self.discrete, config)
+                    self.assertEqual(config, {**mlp, **options})
                 modules = network.output.modules()
                 count = sum(isinstance(layer, torch.nn.Linear) for layer in modules)
                 self.assertEqual(layers.Linear.call_count, count)
                 self.assertEqual(network({"state": mlp_states}).shape, mlp_shape)
 
             with self.subTest(network=network_cls.__name__, layer_type="CNN"):
-                cnn_kwargs = {
-                    "input_spec": {"image": {"shape": (8, 8, 3)}},
-                    "action_spec": self.discrete,
-                    "layer_type": "CNN",
-                    "network_kwargs": network_kwargs,
-                    **kwargs,
-                }
-                network = network_cls(**cnn_kwargs)
+                config = {**cnn, **options}
+                network = network_cls(image_spec, self.discrete, config)
                 self.assertEqual(network({"image": cnn_states}).shape, cnn_shape)
 
-        dueling_kwargs = {
-            "input_spec": {"state": {"shape": (6,)}},
-            "action_spec": self.discrete,
-            "layer_type": "MLP",
-            "network_kwargs": {"mlp_hidden_dims": (16, 8)},
-        }
-        dueling_network = DuelingQNetwork(**dueling_kwargs).double()
+        dueling_network = DuelingQNetwork(state_spec, self.discrete, mlp).double()
         mlp_states = mlp_states.double()
         features = dueling_network.layers(mlp_states)
         state_values = dueling_network.output["V"](features)
@@ -881,23 +868,22 @@ class NetworkTest(unittest.TestCase):
     def test_impala_cnn_network_outputs(self):
         state_dim = (15, 17, 6)
         states = {"image": torch.rand(2, *state_dim)}
-        network_kwargs = {
+        obs_spec = {"image": {"shape": state_dim}}
+        features = {
             "stage_channels": (4, 8),
             "blocks_per_stage": (1, 2),
             "impala_hidden_dims": (16, 8),
         }
-        obs_spec = {"image": {"shape": state_dim}}
-        feature_kwargs = {"input_spec": obs_spec, "network_kwargs": network_kwargs}
-        action_kwargs = {"action_spec": self.discrete}
+        action_args = (obs_spec, self.discrete)
         network_cases = (
-            (StochasticActorNetwork, "IMPALA_CNN", action_kwargs, (2, 3)),
-            (ValueCriticNetwork, "IMPALA-CNN", {}, (2, 1)),
-            (QCriticNetwork, "ImpalaCNN", action_kwargs, (2, 3)),
+            (StochasticActorNetwork, "IMPALA_CNN", action_args, (2, 3)),
+            (ValueCriticNetwork, "IMPALA-CNN", (obs_spec,), (2, 1)),
+            (QCriticNetwork, "ImpalaCNN", action_args, (2, 3)),
         )
-        for network_cls, layer_type, kwargs, shape in network_cases:
+        for network_cls, layer_type, args, shape in network_cases:
             with self.subTest(network=network_cls.__name__):
-                model_kwargs = {**feature_kwargs, "layer_type": layer_type, **kwargs}
-                network = network_cls(**model_kwargs)
+                config = {"layer_type": layer_type, **features}
+                network = network_cls(*args, config)
                 self.assertIsInstance(network.layers, ImpalaCNN)
                 self.assertEqual(network.layers.output_dim, 8)
                 output = network(states)
@@ -909,7 +895,8 @@ class NetworkTest(unittest.TestCase):
         state_dim = (32, 32, 3)
         states = {"image": torch.randn(2, *state_dim)}
         actions = {"action": torch.randn(2, 2)}
-        network_kwargs = {
+        resnet = {
+            "layer_type": "RESNET",
             "stem_channels": 8,
             "stage_channels": (8, 16),
             "blocks_per_stage": (1, 1),
@@ -917,36 +904,24 @@ class NetworkTest(unittest.TestCase):
         }
 
         obs_spec = {"image": {"shape": state_dim}}
-        feature_kwargs = {
-            "input_spec": obs_spec,
-            "layer_type": "RESNET",
-            "network_kwargs": network_kwargs,
-        }
-        actor = StochasticActorNetwork(action_spec=self.discrete, **feature_kwargs)
+        actor = StochasticActorNetwork(obs_spec, self.discrete, resnet)
         self.assertEqual(actor(states)["action"]["logits"].shape, (2, 3))
 
-        continuous_kwargs = {**feature_kwargs, "action_spec": self.continuous}
-        deterministic_actor = DeterministicActorNetwork(**continuous_kwargs)
-        self.assertEqual(deterministic_actor(states)["action"].shape, (2, 2))
+        deterministic = DeterministicActorNetwork(obs_spec, self.continuous, resnet)
+        self.assertEqual(deterministic(states)["action"].shape, (2, 2))
 
-        value_critic = ValueCriticNetwork(**feature_kwargs)
+        value_critic = ValueCriticNetwork(obs_spec, resnet)
         self.assertEqual(value_critic(states).shape, (2, 1))
 
-        encoders = {"image": {"layer_type": "RESNET", **network_kwargs}}
-        critic_kwargs = {
-            "input_spec": obs_spec,
-            "action_spec": self.continuous,
-            "layer_type": "MLP",
-            "network_kwargs": {"encoders": encoders},
-        }
-        q_critic = QCriticNetwork(**critic_kwargs)
+        config = {"layer_type": "MLP", "encoders": {"image": resnet}}
+        q_critic = QCriticNetwork(obs_spec, self.continuous, config)
         self.assertEqual(q_critic(states, action=actions).shape, (2, 1))
 
-        discrete_q_critic = QCriticNetwork(action_spec=self.discrete, **feature_kwargs)
+        discrete_q_critic = QCriticNetwork(obs_spec, self.discrete, resnet)
         self.assertEqual(discrete_q_critic(states).shape, (2, 3))
 
-        quantile_critic_kwargs = {**critic_kwargs, "num_quantiles": 5}
-        quantile_critic = QuantileCriticNetwork(**quantile_critic_kwargs)
+        quantiles = {**config, "num_quantiles": 5}
+        quantile_critic = QuantileCriticNetwork(obs_spec, self.continuous, quantiles)
         self.assertEqual(quantile_critic(states, action=actions).shape, (2, 1, 5))
 
         network_cases = (
@@ -955,59 +930,46 @@ class NetworkTest(unittest.TestCase):
             (CategoricalQNetwork, {"num_atoms": 5}, (2, 3, 5)),
             (QuantileCriticNetwork, {"num_quantiles": 7}, (2, 3, 7)),
         )
-        for network_cls, kwargs, expected_shape in network_cases:
+        for network_cls, options, expected_shape in network_cases:
             with self.subTest(network=network_cls.__name__):
-                model_kwargs = {**feature_kwargs, **kwargs}
-                network = network_cls(action_spec=self.discrete, **model_kwargs)
+                config = {**resnet, **options}
+                network = network_cls(obs_spec, self.discrete, config)
                 self.assertEqual(network(states).shape, expected_shape)
 
     def test_network_checkpoint_roundtrip(self):
-        feature_kwargs = {
-            "input_spec": {"state": {"shape": (4,)}},
-            "layer_type": "MLP",
-            "network_kwargs": {"mlp_hidden_dims": (8, 8)},
-        }
+        obs_spec = {"state": {"shape": (4,)}}
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (8, 8)}
         discrete = {"action": {"type": "discrete", "n": 2}}
-        continuous_kwargs = {**feature_kwargs, "action_spec": self.continuous}
-        discrete_kwargs = {**feature_kwargs, "action_spec": discrete}
-        cnn = {"conv_layers": ((4, 3, 1, 0),), "conv_hidden_dims": (8,)}
-        image_spec = {"image": {"shape": (8, 8, 3)}}
-        cnn_kwargs = {
-            "input_spec": image_spec,
+        cnn = {
             "layer_type": "CNN",
-            "network_kwargs": cnn,
+            "conv_layers": ((4, 3, 1, 0),),
+            "conv_hidden_dims": (8,),
         }
-        cnn_actor_kwargs = {**cnn_kwargs, "action_spec": discrete}
-        cnn_deterministic_kwargs = {**cnn_kwargs, "action_spec": self.continuous}
-        cnn_critic_kwargs = {
-            "input_spec": image_spec,
-            "action_spec": self.continuous,
-            "layer_type": "MLP",
-            "network_kwargs": {"encoders": {"image": {"layer_type": "CNN", **cnn}}},
-        }
+        image_spec = {"image": {"shape": (8, 8, 3)}}
+        head = {"layer_type": "MLP", "encoders": {"image": cnn}}
         states = {"state": torch.randn(4, 4)}
         actions = {"action": {"action": torch.randn(4, 2)}}
         images = {"image": torch.randn(2, 8, 8, 3)}
         image_actions = {"action": {"action": torch.randn(2, 2)}}
         network_cases = (
-            (StochasticActorNetwork, continuous_kwargs, states, {}),
-            (QCriticNetwork, continuous_kwargs, states, actions),
-            (QCriticNetwork, discrete_kwargs, states, {}),
-            (StochasticActorNetwork, cnn_actor_kwargs, images, {}),
-            (DeterministicActorNetwork, cnn_deterministic_kwargs, images, {}),
-            (QCriticNetwork, cnn_critic_kwargs, images, image_actions),
+            (StochasticActorNetwork, obs_spec, self.continuous, mlp, states, {}),
+            (QCriticNetwork, obs_spec, self.continuous, mlp, states, actions),
+            (QCriticNetwork, obs_spec, discrete, mlp, states, {}),
+            (StochasticActorNetwork, image_spec, discrete, cnn, images, {}),
+            (DeterministicActorNetwork, image_spec, self.continuous, cnn, images, {}),
+            (QCriticNetwork, image_spec, self.continuous, head, images, image_actions),
         )
-        for network_cls, kwargs, inputs, extra in network_cases:
+        for network_cls, spec, action_spec, config, inputs, extra in network_cases:
             network_name = network_cls.__name__
-            layer_type = kwargs["layer_type"]
+            layer_type = config["layer_type"]
             with self.subTest(network=network_name, layer_type=layer_type):
-                network = network_cls(**kwargs)
+                network = network_cls(spec, action_spec, config)
                 with io.BytesIO() as checkpoint:
                     torch.save(network.state_dict(), checkpoint)
                     checkpoint.seek(0)
                     weights = torch.load(checkpoint, weights_only=True)
 
-                restored = network_cls(**kwargs)
+                restored = network_cls(spec, action_spec, config)
                 restored.load_state_dict(weights)
                 expected = network(inputs, **extra)
                 torch.testing.assert_close(restored(inputs, **extra), expected)

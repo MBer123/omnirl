@@ -14,20 +14,14 @@ class Network(nn.Module, ABC):
 
     Args:
         input_spec: Observation specification or encoded feature dimension.
-        layer_type: Type of feature network to use.
-        network_kwargs: Keyword arguments used to build the feature network.
+        network_kwargs: Keyword arguments used to build the network.
     """
 
-    def __init__(
-        self,
-        input_spec: dict | int,
-        layer_type: str,
-        network_kwargs: dict,
-    ):
+    def __init__(self, input_spec: dict | int, network_kwargs: dict):
         super().__init__()
-        network_kwargs = network_kwargs.copy()
-        encoders = network_kwargs.pop("encoders", None)
-        layer_type = layer_type.upper()
+        layer_kwargs = network_kwargs.copy()
+        layer_type = layer_kwargs.pop("layer_type").upper()
+        encoders = layer_kwargs.pop("encoders", None)
 
         self.encoder = None
         self.input_name = None
@@ -43,13 +37,13 @@ class Network(nn.Module, ABC):
             layer = Encoder.layer_types[layer_type]
             input_dim = shape[-1] if layer_type == "MLP" or layer.recurrent else shape
 
-        self.layers = self._build_layers(input_dim, layer_type, network_kwargs)
+        self.layers = self._build_layers(input_dim, layer_type, layer_kwargs)
         encoder_recurrent = self.encoder is not None and self.encoder.recurrent
         self.recurrent = self.layers.recurrent or encoder_recurrent
 
-    def _build_layers(self, input_dim, layer_type, network_kwargs):
+    def _build_layers(self, input_dim, layer_type, layer_kwargs):
         """Build the feature network for the encoded observations."""
-        return Encoder.layer_types[layer_type](input_dim, **network_kwargs)
+        return Encoder.layer_types[layer_type](input_dim, **layer_kwargs)
 
     @staticmethod
     def reset_hidden_states(hidden_states, rows=None):

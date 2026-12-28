@@ -1,15 +1,9 @@
-import copy
-import os
-
 import ray
 import torch
-import torch.distributed as torch_dist
 import torch.nn as nn
-import torch.optim as optim
 
 from omnirl.algorithms.base.learner import SoftActorCriticLearner
 from omnirl.networks import QuantileCriticNetwork
-from omnirl.utils import tree_map
 
 
 @ray.remote
@@ -67,6 +61,11 @@ class Learner(SoftActorCriticLearner):
         master_addr: str = "127.0.0.1",
         master_port: int = 29500,
     ):
+        # Initialize parameters
+        self.num_critics = num_critics
+        self.num_quantiles = num_quantiles
+        self.drop_per_net = drop_per_net
+
         super().__init__(
             obs_spec=obs_spec,
             action_spec=action_spec,
@@ -89,44 +88,26 @@ class Learner(SoftActorCriticLearner):
             master_port=master_port,
         )
 
-        # Initialize parameters
-        self.num_critics = num_critics
-        self.num_quantiles = num_quantiles
-        self.drop_per_net = drop_per_net
+    def _init_critics(self, input_spec, config, critic_lr):
+        """Build the ensemble and copy the synchronized critics into the targets."""
+        options = {**config, "num_quantiles": self.num_quantiles}
+        self.critics = nn.ModuleList()
+        for _ in range(self.num_critics):
+            critic = QuantileCriticNetwork(input_spec, self.action_spec, options)
+            self.critics.append(critic.to(self.device))
 
-        # Initialize online network and target network
-        critic_kwargs = network_kwargs["critic"].copy()
-        critic_layer_type = critic_kwargs.pop("layer_type")
-        critics = [
-            QuantileCriticNetwork(
-                input_spec=self.input_spec,
-                action_spec=action_spec,
-                layer_type=critic_layer_type,
-                num_quantiles=num_quantiles,
-                network_kwargs=critic_kwargs,
-            )
-            for _ in range(num_critics)
-        ]
-        online_list = [critic.to(self.device) for critic in critics]
-        target_list = [copy.deepcopy(critic).to(self.device) for critic in critics]
+        self.train_critics = [self._wrap_ddp(critic) for critic in self.critics]
+        self.target_critics = self._make_target(self.critics)
+        params = self.critics.parameters()
+        self.critic_optimizer = self._make_optimizer(params, critic_lr)
 
-        self.critics = nn.ModuleList(online_list)
-        self.target_critics = nn.ModuleList(target_list)
-
-        self.critics.train()
-        self.target_critics.eval()
-
-        if self.is_distributed:
-            self.train_critics = [self._wrap_ddp(critic) for critic in self.critics]
-            for critic, target_critic in zip(self.critics, self.target_critics):
-                target_critic.load_state_dict(critic.state_dict())
-        else:
-            self.train_critics = self.critics
-
-        # Initialize optimizer
-        self.critic_optimizers = []
-        for critic in self.critics:
-            self.critic_optimizers.append(optim.Adam(critic.parameters(), lr=critic_lr))
+    def _checkpoint_items(self):
+        """Include the complete ensemble, its targets and the optimizer."""
+        items = super()._checkpoint_items()
+        items["critics"] = self.critics
+        items["target_critics"] = self.target_critics
+        items["critic_optimizer"] = self.critic_optimizer
+        return items
 
     def _quantile_huber_loss(self, current_quantiles, target_quantiles):
         """Huber loss for two quantiles."""
@@ -144,37 +125,13 @@ class Learner(SoftActorCriticLearner):
     def learn(self, batch):
         """Sample a batch from replay buffer and update the online network."""
         inputs = self._prepare_batch(batch)
-        states, actions, _, rewards_tensor, next_states, terminals_tensor = inputs
+        states, actions, _, rewards, next_states, terminals = inputs
 
-        batch_size = rewards_tensor.numel()
+        batch_size = rewards.numel()
         loss_scale = self._loss_scales(batch_size)[0]
 
-        actor_input = states
-        next_actor_input = next_states
-        if self.encoder is not None and not self.encoder.recurrent:
-            features = self.train_encoder(states)
-            shared, actor_input, states = self._detach_shared_features(features)
-            with torch.no_grad():
-                next_actor_input = self.encoder(next_states)
-                next_states = self.target_encoder(next_states)
-
-        if self.recurrent:
-            dones = torch.tensor(batch["dones"], device=self.device)
-            output, next_output, *encoder_outputs = self._sequence_outputs(
-                states=actor_input,
-                next_states=next_actor_input,
-                dones=dones,
-                initial_states=batch["initial_hidden_states"],
-            )
-            if encoder_outputs:
-                features, shared, states, next_states = encoder_outputs
-
-            if self.actor.recurrent:
-                states = tree_map(lambda x: x.flatten(0, 1), states)
-                next_states = tree_map(lambda x: x.flatten(0, 1), next_states)
-        else:
-            with torch.no_grad():
-                next_output = self.actor(next_actor_input)
+        outputs = self._policy_outputs(batch, states, next_states)
+        output, next_output, states, next_states, features, shared = outputs
 
         with torch.no_grad():
             # Compute next log probabilities
@@ -197,39 +154,23 @@ class Learner(SoftActorCriticLearner):
             soft_next_quantiles = next_quantiles - next_logs @ alpha
 
             # Compute target values
-            soft_next_quantiles[terminals_tensor] = 0.0
-            target_quantiles = rewards_tensor + self.gamma * soft_next_quantiles
+            soft_next_quantiles[terminals] = 0.0
+            target_quantiles = rewards + self.gamma * soft_next_quantiles
 
-        # Quantiles predicted by online network
-        quantiles_list = []
+        # Average the quantile regression loss across critics
+        losses = []
         for critic in self.train_critics:
-            quantiles = critic(states, action=actions)
-            quantiles_list.append(quantiles.squeeze(1))
+            quantiles = critic(states, action=actions).squeeze(1)
+            losses.append(self._quantile_huber_loss(quantiles, target_quantiles))
 
-        # Update critic network
-        critic_loss = 0.0
-        for quantiles in quantiles_list:
-            huber_loss = self._quantile_huber_loss(quantiles, target_quantiles)
-            critic_loss = critic_loss + huber_loss
-        critic_loss = critic_loss / self.num_critics
-
-        for optimizer in self.critic_optimizers:
-            optimizer.zero_grad()
+        critic_loss = sum(losses) / self.num_critics
+        self.critic_optimizer.zero_grad()
         critic_loss.backward(gradient=loss_scale)
-        for optimizer in self.critic_optimizers:
-            optimizer.step()
+        self.critic_optimizer.step()
 
-        # Compute log probabilities using re-sampling techology
-        if not self.recurrent:
-            output = self.train_actor(actor_input)
+        # Freeze critic parameters while differentiating the actor objective
         new_actions, _, expected_logs = self._sample_actions(output, True)
-
-        # Freeze critics during actor update
-        for critic in self.critics:
-            for p in critic.parameters():
-                p.requires_grad_(False)
-
-        # Compute action value
+        self.critics.requires_grad_(False)
         if self.encoder is not None:
             states = states.detach()
         q = []
@@ -244,107 +185,23 @@ class Learner(SoftActorCriticLearner):
         actor_loss.backward(gradient=loss_scale)
         self.actor_optimizer.step()
 
-        # Unfreeze critics after actor update
-        for critic in self.critics:
-            for p in critic.parameters():
-                p.requires_grad_(True)
-
-        if self.encoder_optimizer is not None:
-            self.encoder_optimizer.zero_grad()
-            features.backward(shared.grad)
-            self.encoder_optimizer.step()
+        self.critics.requires_grad_(True)
+        self._update_encoder(features, shared)
 
         # Soft update target network
-        for critic, target_critic in zip(self.critics, self.target_critics):
-            self._update_network_parameters(critic, target_critic)
+        self._soft_update(self.critics, self.target_critics)
         if self.encoder is not None:
-            self._update_network_parameters(self.encoder, self.target_encoder)
+            self._soft_update(self.encoder, self.target_encoder)
 
         # Update temperature
         error = expected_logs.detach().mean(dim=0) + self.target_entropy
         temp_loss = -torch.dot(self.log_alpha, error)
 
-        self.alpha_optimizer.zero_grad()
-        temp_loss.backward(gradient=loss_scale)
-        if self.is_distributed:
-            torch_dist.all_reduce(self.log_alpha.grad)
-            self.log_alpha.grad.div_(torch_dist.get_world_size())
-        self.alpha_optimizer.step()
+        self._update_temperature(temp_loss, loss_scale)
 
-        # Update model version
-        self.version += 1
-
-        return {
-            "log": {
-                "actor_loss": actor_loss.item(),
-                "critic_loss": critic_loss.item(),
-                "temp_loss": temp_loss.item(),
-            },
-            "memory": {"version": self.version},
-            "version": self.get_version(),
-            "trained_samples": int(batch_size),
+        log = {
+            "actor_loss": actor_loss.item(),
+            "critic_loss": critic_loss.item(),
+            "temp_loss": temp_loss.item(),
         }
-
-    def save_checkpoint(self):
-        """Save actor, critic and optimizer into checkpoint file."""
-        if self.rank != 0:
-            return
-
-        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
-
-        ckpt = {
-            "actor": self._state_dict(self.actor),
-            "critics": [self._state_dict(c) for c in self.critics],
-            "target_critics": [self._state_dict(c) for c in self.target_critics],
-            "log_alpha": self.log_alpha,
-            "actor_optimizer": self.actor_optimizer.state_dict(),
-            "critic_optimizers": [op.state_dict() for op in self.critic_optimizers],
-            "alpha_optimizer": self.alpha_optimizer.state_dict(),
-            "version": self.version,
-        }
-        if self.encoder is not None:
-            ckpt["encoder"] = self._state_dict(self.encoder)
-            ckpt["target_encoder"] = self._state_dict(self.target_encoder)
-        if self.encoder_optimizer is not None:
-            ckpt["encoder_optimizer"] = self.encoder_optimizer.state_dict()
-        torch.save(ckpt, path)
-
-        eval_path = os.path.join(self.ckpt_dir, f"agent_{self.version}.pth")
-        torch.save(self.get_weights(), eval_path)
-
-    def load_checkpoint(self):
-        """Load actor, critic and optimizer from checkpoint file."""
-        path = os.path.join(self.ckpt_dir, "checkpoint.ckpt")
-        ckpt = torch.load(path, map_location=self.device)
-
-        # Load both online and target network
-        self.actor.load_state_dict(ckpt["actor"])
-
-        critic_zip = zip(self.critics, ckpt["critics"], strict=True)
-        for critic, state_dict in critic_zip:
-            critic.load_state_dict(state_dict)
-
-        target_zip = zip(self.target_critics, ckpt["target_critics"], strict=True)
-        for target_critic, state_dict in target_zip:
-            target_critic.load_state_dict(state_dict)
-        if self.encoder is not None:
-            self.encoder.load_state_dict(ckpt["encoder"])
-            self.target_encoder.load_state_dict(ckpt["target_encoder"])
-
-        # Load alpha parameter
-        self.log_alpha.data.copy_(ckpt["log_alpha"].to(self.device))
-
-        # Load actor, critic and alpha optimizer state
-        self.actor_optimizer.load_state_dict(ckpt["actor_optimizer"])
-
-        opt_zip = zip(self.critic_optimizers, ckpt["critic_optimizers"], strict=True)
-        for optimizer, state_dict in opt_zip:
-            optimizer.load_state_dict(state_dict)
-        self.alpha_optimizer.load_state_dict(ckpt["alpha_optimizer"])
-        if self.encoder_optimizer is not None:
-            self.encoder_optimizer.load_state_dict(ckpt["encoder_optimizer"])
-
-        # Load model version
-        self.version = ckpt["version"]
-
-        return {"version": self.get_version(), "weights": self.get_weights()}
+        return self._finish_update(batch_size, log)

@@ -1,6 +1,5 @@
 import ray
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import StochasticLearner
@@ -22,7 +21,7 @@ class Learner(StochasticLearner):
         rho_bar: Clipping threshold for importance sampling ratios in V-trace.
         c_bar: Clipping threshold for trace coefficients in V-trace.
         actor_lr: Learning rate for the actor optimizer.
-        critic_lr: Learning rate for the critic optimizer.
+        critic_lr: Learning rate for each critic optimizer.
         encoder_lr: Learning rate for the encoder optimizer.
         encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
@@ -85,112 +84,55 @@ class Learner(StochasticLearner):
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
         tensors = self._prepare_batch(batch)
-        observations, actions, rewards_tensor, terminals_tensor, dones_tensor = tensors
-        states, flat_states, flat_next_states = observations
-        flat_actions = {}
-        for name, action in actions.items():
-            flat_actions[name] = action.flatten(0, 1)
-        log_probs_tensor = torch.tensor(batch["log_probs"], device=self.device)
-
-        B, T = rewards_tensor.shape
+        observations, actions, rewards, terminals, dones = tensors
+        initial_states = batch.get("initial_hidden_states")
+        B, T = rewards.shape
         loss_scale = self._loss_scales(B * T)[0]
 
-        initial_states = batch.get("initial_hidden_states")
-        if self.encoder is not None and not self.encoder.recurrent:
-            flat_states = self.train_encoder(flat_states)
-            states = flat_states.unflatten(0, (B, T))
-            if self.encoder_grad == "critic":
-                states = states.detach()
-            with torch.no_grad():
-                flat_next_states = self.encoder(flat_next_states)
-
-        actor_args = states, dones_tensor, initial_states, flat_next_states
-        output = self._actor_outputs(*actor_args)
-        if self.encoder is not None:
-            if self.encoder.recurrent:
-                output, flat_states, flat_next_states = output
-            if self.encoder_grad == "actor":
-                flat_states = flat_states.detach()
-
+        # Evaluate the current policy and bootstrap the next states
+        outputs = self._rollout_outputs(observations, dones, initial_states)
+        output, flat_states, flat_next_states = outputs
+        flat_actions = {name: action.flatten(0, 1) for name, action in actions.items()}
         results = self._evaluate_action(output, flat_actions)
-        new_log_probs = results["log_probs"].view(B, T)
-        dist_entropy = results["dist_entropy"].view(B, T)
+        log_probs = results["log_probs"].view(B, T)
         state_values = self.train_critic(flat_states).view(B, T)
-
-        # Compute V-trace
         with torch.no_grad():
-            next_state_values = self.critic(flat_next_states).squeeze(-1)
-            next_state_values = next_state_values.view(B, T)
+            next_values = self.critic(flat_next_states).view(B, T)
 
-            state_values_detached = state_values.detach()
+        # Compute V-trace, bootstrapping truncations but stopping the trace at resets
+        with torch.no_grad():
+            old_log_probs = torch.as_tensor(batch["log_probs"], device=self.device)
+            rhos = (log_probs - old_log_probs).exp()
+            clipped_rhos = rhos.clamp_max(self.rho_bar)
+            clipped_cs = rhos.clamp_max(self.c_bar)
 
-            log_rhos = new_log_probs.detach() - log_probs_tensor
-            rhos = torch.exp(log_rhos)
+            next_values = next_values * (1.0 - terminals)
+            td_target = rewards + self.gamma * next_values
+            deltas = clipped_rhos * (td_target - state_values)
+            discounts = self.gamma * clipped_cs * (1.0 - dones)
+            vs = state_values + self._discounted_sum(deltas, discounts)
 
-            clipped_rhos = torch.clamp(rhos, max=self.rho_bar)
-            clipped_cs = torch.clamp(rhos, max=self.c_bar)
+            next_vs = next_values.clone()
+            reset = dones[:, :-1].bool()
+            next_vs[:, :-1] = torch.where(reset, next_values[:, :-1], vs[:, 1:])
+            bootstrap = self.gamma * (1.0 - terminals) * next_vs
+            pg_advantages = clipped_rhos * (rewards + (bootstrap - state_values))
 
-            next_state_values = next_state_values * (1.0 - terminals_tensor)
-            td_target = rewards_tensor + self.gamma * next_state_values
-            deltas = clipped_rhos * (td_target - state_values_detached)
-
-            vs = torch.zeros_like(rewards_tensor, device=self.device)
-            acc = torch.zeros(B, device=self.device)
-            discounts = self.gamma * clipped_cs * (1.0 - dones_tensor)
-
-            for t in reversed(range(T)):
-                acc = deltas[:, t] + discounts[:, t] * acc
-                vs[:, t] = state_values_detached[:, t] + acc
-
-            next_vs = torch.zeros_like(vs, device=self.device)
-            if T > 1:
-                done_t = dones_tensor[:, :-1].bool()
-                bootstrap_vs = next_state_values[:, :-1]
-                future_vs = vs[:, 1:]
-                next_vs[:, :-1] = torch.where(done_t, bootstrap_vs, future_vs)
-            next_vs[:, -1] = next_state_values[:, -1]
-
-            bootstrap_value = self.gamma * (1.0 - terminals_tensor) * next_vs
-            value_residual = bootstrap_value - state_values_detached
-            pg_advantages = clipped_rhos * (rewards_tensor + value_residual)
-
-        actor_loss = -(new_log_probs * pg_advantages).mean()
+        actor_loss = -(log_probs * pg_advantages).mean()
         critic_loss = F.mse_loss(state_values, vs)
-        entropy_loss = dist_entropy.mean()
-
+        entropy_loss = results["dist_entropy"].mean()
         loss = actor_loss + self.vf_coef * critic_loss - self.ent_coef * entropy_loss
+        self._optimize(loss, loss_scale)
 
         unbiased = vs.numel() > 1
         value_error_var = torch.var(vs - state_values.detach(), unbiased=unbiased)
         return_var = torch.var(vs, unbiased=unbiased)
         explained_var = 1 - value_error_var / (return_var + 1e-8)
-        rho_mean = clipped_rhos.mean()
-
-        self.actor_optimizer.zero_grad()
-        self.critic_optimizer.zero_grad()
-        if self.encoder_optimizer is not None:
-            self.encoder_optimizer.zero_grad()
-        loss.backward(gradient=loss_scale)
-        nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-        nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-        self.actor_optimizer.step()
-        self.critic_optimizer.step()
-        if self.encoder_optimizer is not None:
-            nn.utils.clip_grad_norm_(self.encoder.parameters(), self.max_grad_norm)
-            self.encoder_optimizer.step()
-
-        # Update model version
-        self.version += 1
-
-        return {
-            "log": {
-                "actor_loss": actor_loss.item(),
-                "critic_loss": critic_loss.item(),
-                "entropy": entropy_loss.item(),
-                "rho_mean": rho_mean.item(),
-                "explained_var": explained_var.item(),
-            },
-            "memory": {"version": self.version},
-            "version": self.get_version(),
-            "trained_samples": int(B * T),
+        log = {
+            "actor_loss": actor_loss.item(),
+            "critic_loss": critic_loss.item(),
+            "entropy": entropy_loss.item(),
+            "rho_mean": clipped_rhos.mean().item(),
+            "explained_var": explained_var.item(),
         }
+        return self._finish_update(B * T, log)

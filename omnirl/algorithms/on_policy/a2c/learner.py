@@ -1,7 +1,5 @@
 import ray
 import torch
-import torch.distributed as torch_dist
-import torch.nn as nn
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import StochasticLearner
@@ -22,7 +20,7 @@ class Learner(StochasticLearner):
         ent_coef: Entropy regularization coefficient used to encourage exploration.
         vf_coef: Coefficient for the critic loss in the total optimization objective.
         actor_lr: Learning rate for the actor optimizer.
-        critic_lr: Learning rate for the critic optimizer.
+        critic_lr: Learning rate for each critic optimizer.
         encoder_lr: Learning rate for the encoder optimizer.
         encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
@@ -83,126 +81,35 @@ class Learner(StochasticLearner):
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
         tensors = self._prepare_batch(batch)
-        observations, actions, rewards_tensor, terminals_tensor, dones_tensor = tensors
-        states, flat_states, flat_next_states = observations
-        flat_actions = {}
-        for name, action in actions.items():
-            flat_actions[name] = action.flatten(0, 1)
-
-        B, T = rewards_tensor.shape
+        observations, actions, rewards, terminals, dones = tensors
+        initial_states = batch.get("initial_hidden_states")
+        B, T = rewards.shape
         loss_scale = self._loss_scales(B * T)[0]
 
-        initial_states = batch.get("initial_hidden_states")
-        if self.encoder is not None and not self.encoder.recurrent:
-            flat_states = self.train_encoder(flat_states)
-            states = flat_states.unflatten(0, (B, T))
-            if self.encoder_grad == "critic":
-                states = states.detach()
-            with torch.no_grad():
-                flat_next_states = self.encoder(flat_next_states)
-
-        actor_args = states, dones_tensor, initial_states, flat_next_states
-        output = self._actor_outputs(*actor_args)
-        if self.encoder is not None:
-            if self.encoder.recurrent:
-                output, flat_states, flat_next_states = output
-            if self.encoder_grad == "actor":
-                flat_states = flat_states.detach()
-
-        # Compute GAE
-        with torch.no_grad():
-            state_values = self.critic(flat_states).squeeze(-1)
-            next_state_values = self.critic(flat_next_states).squeeze(-1)
-
-            state_values = state_values.view(B, T)
-            next_state_values = next_state_values.view(B, T)
-
-            next_state_values = next_state_values * (1.0 - terminals_tensor)
-            td_target = rewards_tensor + self.gamma * next_state_values
-            deltas = td_target - state_values
-
-            advantages = torch.zeros_like(rewards_tensor, device=self.device)
-            gae = torch.zeros(B, device=self.device)
-            discounts = self.gamma * self.lambda_ * (1.0 - dones_tensor)
-
-            for t in reversed(range(T)):
-                gae = deltas[:, t] + discounts[:, t] * gae
-                advantages[:, t] = gae
-
-            returns = advantages + state_values
-
-            # Global statistics: sum(A), sum(A^2), sum(R), sum(R^2), sample count
-            stats = torch.stack(
-                (
-                    advantages.sum(dtype=torch.float64),
-                    advantages.double().square().sum(),
-                    returns.sum(dtype=torch.float64),
-                    returns.double().square().sum(),
-                    advantages.new_tensor(advantages.numel(), dtype=torch.float64),
-                )
-            )
-            if self.is_distributed:
-                torch_dist.all_reduce(stats)
-
-            advantage_sum = stats[0]
-            advantage_square_sum = stats[1]
-            return_sum = stats[2]
-            return_square_sum = stats[3]
-            count = stats[4]
-
-            advantage_var = advantage_square_sum - advantage_sum.square() / count
-            advantage_var = (advantage_var / (count - 1).clamp_min(1)).clamp_min(0)
-
-            return_var = return_square_sum - return_sum.square() / count
-            return_var = (return_var / (count - 1).clamp_min(1)).clamp_min(0)
-
-            advantage_mean = advantage_sum / count
-            advantage_mean = advantage_mean.to(advantages)
-            advantage_std = advantage_var.sqrt().to(advantages)
-            advantages = (advantages - advantage_mean) / (advantage_std + 1e-8)
-
-            explained_var = (1 - advantage_var / (return_var + 1e-8)).item()
-
-        flat_advantages = advantages.reshape(B * T)
-        flat_returns = returns.reshape(B * T)
-
-        state_values = self.train_critic(flat_states).squeeze(-1)
-
-        # Compute action log-probabilities for the sampled actions.
+        # Evaluate the current policy and bootstrap the next states
+        outputs = self._rollout_outputs(observations, dones, initial_states)
+        output, flat_states, flat_next_states = outputs
+        flat_actions = {name: action.flatten(0, 1) for name, action in actions.items()}
         results = self._evaluate_action(output, flat_actions)
-        log_probs = results["log_probs"]
-        dist_entropy = results["dist_entropy"]
+        log_probs = results["log_probs"].view(B, T)
+        state_values = self.train_critic(flat_states).view(B, T)
+        with torch.no_grad():
+            next_values = self.critic(flat_next_states).view(B, T)
 
-        actor_loss = -(log_probs * flat_advantages).mean()
-        critic_loss = F.mse_loss(state_values, flat_returns)
-        entropy_loss = dist_entropy.mean()
+        # Compute GAE and the entropy-regularized actor-critic objective
+        targets = self._gae(state_values, next_values, rewards, terminals, dones)
+        advantages, returns, explained_var = targets
+        actor_loss = -(log_probs * advantages).mean()
+        critic_loss = F.mse_loss(state_values, returns)
+        entropy_loss = results["dist_entropy"].mean()
 
         loss = actor_loss + self.vf_coef * critic_loss - self.ent_coef * entropy_loss
+        self._optimize(loss, loss_scale)
 
-        self.actor_optimizer.zero_grad()
-        self.critic_optimizer.zero_grad()
-        if self.encoder_optimizer is not None:
-            self.encoder_optimizer.zero_grad()
-        loss.backward(gradient=loss_scale)
-        nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-        nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-        self.actor_optimizer.step()
-        self.critic_optimizer.step()
-        if self.encoder_optimizer is not None:
-            nn.utils.clip_grad_norm_(self.encoder.parameters(), self.max_grad_norm)
-            self.encoder_optimizer.step()
-
-        # Update model version
-        self.version += 1
-
-        return {
-            "log": {
-                "actor_loss": actor_loss.item(),
-                "critic_loss": critic_loss.item(),
-                "entropy": entropy_loss.item(),
-                "explained_var": explained_var,
-            },
-            "memory": {"version": self.version},
-            "version": self.get_version(),
-            "trained_samples": int(B * T),
+        log = {
+            "actor_loss": actor_loss.item(),
+            "critic_loss": critic_loss.item(),
+            "entropy": entropy_loss.item(),
+            "explained_var": explained_var,
         }
+        return self._finish_update(B * T, log)

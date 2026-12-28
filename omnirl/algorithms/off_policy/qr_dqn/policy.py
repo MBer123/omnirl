@@ -1,10 +1,8 @@
-import torch
-
-from omnirl.algorithms.base.policy import EpsilonGreedyPolicy, policy_inference
+from omnirl.algorithms.base.policy import DQNPolicy, policy_inference
 from omnirl.networks import QuantileCriticNetwork
 
 
-class Policy(EpsilonGreedyPolicy):
+class Policy(DQNPolicy):
     """
     QR-DQN policy used for local inference.
 
@@ -17,9 +15,11 @@ class Policy(EpsilonGreedyPolicy):
         decay_steps: Number of learner updates over which epsilon decays.
         random_warmup: Whether fresh training uses random warm-up actions.
         num_quantiles: Number of quantiles.
-        use_cuda_graph: Capture and replay the feedforward Q-network on CUDA.
-        device: Torch device to run the network on.
+        use_cuda_graph: Capture and replay the feedforward network on CUDA.
+        device: Torch device to run the networks on.
     """
+
+    network_type = QuantileCriticNetwork
 
     def __init__(
         self,
@@ -34,42 +34,18 @@ class Policy(EpsilonGreedyPolicy):
         use_cuda_graph: bool = False,
         device: str = "cpu",
     ):
-        # Initialize device
-        self.device = torch.device("cuda:0" if device == "gpu" else "cpu")
-
-        # Initialize online network
-        network_kwargs = network_kwargs.copy()
-        layer_type = network_kwargs.pop("layer_type")
-        q_net = QuantileCriticNetwork(
-            input_spec=obs_spec,
-            action_spec=action_spec,
-            layer_type=layer_type,
-            num_quantiles=num_quantiles,
-            network_kwargs=network_kwargs,
-        )
+        network_kwargs = {**network_kwargs, "num_quantiles": num_quantiles}
         super().__init__(
+            obs_spec=obs_spec,
             action_spec=action_spec,
+            network_kwargs=network_kwargs,
             epsilon_start=epsilon_start,
             epsilon_end=epsilon_end,
             decay_steps=decay_steps,
             random_warmup=random_warmup,
+            use_cuda_graph=use_cuda_graph,
+            device=device,
         )
-
-        self.q_eval = q_net.to(self.device)
-        self.q_eval.eval()
-        self._init_inference(self.q_eval, use_cuda_graph)
-
-    def reset_hidden_states(self, states, rows=None):
-        """Reset the Q-network's hidden states for all or selected batch entries."""
-        return self.q_eval.reset_hidden_states(states, rows=rows)
-
-    def set_weights(self, weights, version=None):
-        """Load external network weights into the online Q-network."""
-        self.q_eval.load_state_dict(weights)
-        if version is not None:
-            self.version = version
-            new_epsilon = self.epsilon_start * self.epsilon_decay**self.version
-            self.epsilon = max(self.epsilon_end, new_epsilon)
 
     @policy_inference
     def choose_action(self, observations, hidden_states=None):

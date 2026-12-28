@@ -1,7 +1,6 @@
 import ray
 import torch
 import torch.distributed as torch_dist
-import torch.nn as nn
 import torch.nn.functional as F
 
 from omnirl.algorithms.base.learner import StochasticLearner
@@ -26,7 +25,7 @@ class Learner(StochasticLearner):
         num_minibatches: Number of minibatches per epoch.
         epsilon_clip: Clipping range used in the PPO surrogate objective.
         actor_lr: Learning rate for the actor optimizer.
-        critic_lr: Learning rate for the critic optimizer.
+        critic_lr: Learning rate for each critic optimizer.
         encoder_lr: Learning rate for the encoder optimizer.
         encoder_grad: Whether the actor, critic or both update the shared encoder.
         max_grad_norm: Maximum gradient norm used for clipping.
@@ -96,11 +95,11 @@ class Learner(StochasticLearner):
     def learn(self, batch):
         """Sample a batch from rollout buffer and update actor and critic networks."""
         tensors = self._prepare_batch(batch)
-        observations, actions, rewards_tensor, terminals_tensor, dones_tensor = tensors
+        observations, actions, rewards, terminals, dones = tensors
+        initial_states = batch.get("initial_hidden_states")
+        B, T = rewards.shape
         states, flat_states, flat_next_states = observations
-        log_probs_tensor = torch.tensor(batch["log_probs"], device=self.device)
-
-        B, T = rewards_tensor.shape
+        log_probs_tensor = torch.as_tensor(batch["log_probs"], device=self.device)
         batch_shape = (B, T) if self.recurrent else (B * T,)
         loss_scales = self._loss_scales(batch_shape[0], self.num_minibatches)
 
@@ -109,90 +108,39 @@ class Learner(StochasticLearner):
             for name, values in actions.items():
                 actions[name] = values.flatten(0, 1)
 
-        initial_states = batch.get("initial_hidden_states")
         if initial_states is not None:
-            func = lambda state: torch.tensor(state, device=self.device)
+            func = lambda state: torch.as_tensor(state, device=self.device)
             initial_states = tree_map(func, initial_states)
 
-        encoder_recurrent = self.encoder is not None and self.encoder.recurrent
+        encoder_recurrent = self.encoder_recurrent
 
         # Compute GAE
         with torch.no_grad():
             if encoder_recurrent:
-                args = states, dones_tensor, initial_states, flat_next_states
+                args = (states, dones, initial_states, flat_next_states)
                 _, flat_states, flat_next_states = self._actor_outputs(*args, act=False)
             elif self.encoder is not None:
                 flat_states = self.encoder(flat_states)
                 flat_next_states = self.encoder(flat_next_states)
 
-            state_values = self.critic(flat_states).squeeze(-1)
-            next_state_values = self.critic(flat_next_states).squeeze(-1)
-
-            state_values = state_values.view(B, T)
-            next_state_values = next_state_values.view(B, T)
-
-            next_state_values = next_state_values * (1.0 - terminals_tensor)
-            td_target = rewards_tensor + self.gamma * next_state_values
-            deltas = td_target - state_values
-
-            advantages = torch.zeros_like(rewards_tensor, device=self.device)
-            gae = torch.zeros(B, device=self.device)
-            discounts = self.gamma * self.lambda_ * (1.0 - dones_tensor)
-
-            for t in reversed(range(T)):
-                gae = deltas[:, t] + discounts[:, t] * gae
-                advantages[:, t] = gae
-
-            returns = advantages + state_values
-
-            # Global statistics: sum(A), sum(A^2), sum(R), sum(R^2), sample count
-            stats = torch.stack(
-                (
-                    advantages.sum(dtype=torch.float64),
-                    advantages.double().square().sum(),
-                    returns.sum(dtype=torch.float64),
-                    returns.double().square().sum(),
-                    advantages.new_tensor(advantages.numel(), dtype=torch.float64),
-                )
-            )
-            if self.is_distributed:
-                torch_dist.all_reduce(stats)
-
-            advantage_sum = stats[0]
-            advantage_square_sum = stats[1]
-            return_sum = stats[2]
-            return_square_sum = stats[3]
-            count = stats[4]
-
-            advantage_var = advantage_square_sum - advantage_sum.square() / count
-            advantage_var = (advantage_var / (count - 1).clamp_min(1)).clamp_min(0)
-
-            return_var = return_square_sum - return_sum.square() / count
-            return_var = (return_var / (count - 1).clamp_min(1)).clamp_min(0)
-
-            advantage_mean = advantage_sum / count
-            advantage_mean = advantage_mean.to(advantages)
-            advantage_std = advantage_var.sqrt().to(advantages)
-            advantages = (advantages - advantage_mean) / (advantage_std + 1e-8)
-
-            explained_var = (1 - advantage_var / (return_var + 1e-8)).item()
+            state_values = self.critic(flat_states).view(B, T)
+            next_values = self.critic(flat_next_states).view(B, T)
+            targets = self._gae(state_values, next_values, rewards, terminals, dones)
+            advantages, returns, explained_var = targets
 
         log_probs_tensor = log_probs_tensor.reshape(batch_shape)
         advantages = advantages.reshape(batch_shape)
         returns = returns.reshape(batch_shape)
 
-        N = batch_shape[0]
-        total_actor_loss = 0.0
-        total_critic_loss = 0.0
-        total_entropy = 0.0
-        total_approx_kl = 0.0
-        total_clip_frac = 0.0
-        num_minibatches = 0
+        batch_size = batch_shape[0]
+        ratio_min = 1 - self.epsilon_clip
+        ratio_max = 1 + self.epsilon_clip
+        metrics = []
         early_stop = False
 
         # PPO mini-batch learning loop
         for _ in range(self.k_epochs):
-            indices = torch.randperm(N, device=self.device)
+            indices = torch.randperm(batch_size, device=self.device)
             minibatch_indices = torch.tensor_split(indices, len(loss_scales))
 
             for mb_idx, loss_scale in zip(minibatch_indices, loss_scales):
@@ -209,7 +157,7 @@ class Learner(StochasticLearner):
                         actor_input = mb_states.detach()
 
                 if self.recurrent:
-                    mb_dones = dones_tensor[mb_idx]
+                    mb_dones = dones[mb_idx]
                     mb_initial = None
                     if initial_states is not None:
                         mb_initial = tree_map(lambda s: s[mb_idx], initial_states)
@@ -233,71 +181,47 @@ class Learner(StochasticLearner):
 
                 log_ratio = new_log_probs - mb_old_log_probs
                 ratios = torch.exp(log_ratio)
-                ratio_max = 1 + self.epsilon_clip
-                ratio_min = 1 - self.epsilon_clip
-                cliped_ratios = torch.clamp(ratios, ratio_min, ratio_max)
+                clipped_ratios = torch.clamp(ratios, ratio_min, ratio_max)
 
                 surrogate_1 = ratios * mb_advantages
-                surrogate_2 = cliped_ratios * mb_advantages
+                surrogate_2 = clipped_ratios * mb_advantages
 
                 actor_loss = -torch.min(surrogate_1, surrogate_2).mean()
                 critic_loss = F.mse_loss(new_state_values, mb_returns)
                 entropy_loss = dist_entropy.mean()
 
                 loss = actor_loss + self.vf_coef * critic_loss
-                loss = loss - self.ent_coef * entropy_loss
+                if self.ent_coef:
+                    loss = loss - self.ent_coef * entropy_loss
 
+                # Accumulate metrics on the training device until the update ends
                 with torch.no_grad():
-                    kl = ratios - 1 - log_ratio
+                    change = ratios - 1
+                    kl = change - log_ratio
                     if self.target_kl is not None and self.is_distributed:
-                        stats = torch.stack((kl.sum(), kl.new_tensor(kl.numel())))
+                        count = kl.new_tensor(kl.numel())
+                        stats = torch.stack((kl.sum(), count))
                         torch_dist.all_reduce(stats)
-                        approx_kl = (stats[0] / stats[1]).item()
+                        approx_kl = stats[0] / stats[1]
                     else:
-                        approx_kl = kl.mean().item()
-                clip_frac = (torch.abs(ratios - 1.0) > self.epsilon_clip).float().mean()
+                        approx_kl = kl.mean()
 
-                total_actor_loss += actor_loss.item()
-                total_critic_loss += critic_loss.item()
-                total_entropy += entropy_loss.item()
-                total_approx_kl += approx_kl
-                total_clip_frac += clip_frac.item()
-                num_minibatches += 1
+                    clipped = change.abs() > self.epsilon_clip
+                    clip_frac = clipped.float().mean()
+                    logs = (actor_loss, critic_loss, entropy_loss, approx_kl, clip_frac)
+                    metrics.append(torch.stack(logs))
 
                 if self.target_kl is not None and approx_kl > 1.5 * self.target_kl:
                     early_stop = True
                     break
 
-                self.actor_optimizer.zero_grad()
-                self.critic_optimizer.zero_grad()
-                if self.encoder_optimizer is not None:
-                    self.encoder_optimizer.zero_grad()
-                loss.backward(gradient=loss_scale)
-                nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-                nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-                self.actor_optimizer.step()
-                self.critic_optimizer.step()
-                if self.encoder_optimizer is not None:
-                    params = self.encoder.parameters()
-                    nn.utils.clip_grad_norm_(params, self.max_grad_norm)
-                    self.encoder_optimizer.step()
+                self._optimize(loss, loss_scale)
 
             if early_stop:
                 break
 
-        # Update model version
-        self.version += 1
-
-        return {
-            "log": {
-                "actor_loss": total_actor_loss / num_minibatches,
-                "critic_loss": total_critic_loss / num_minibatches,
-                "entropy": total_entropy / num_minibatches,
-                "approx_kl": total_approx_kl / num_minibatches,
-                "clip_frac": total_clip_frac / num_minibatches,
-                "explained_var": explained_var,
-            },
-            "memory": {"version": self.version},
-            "version": self.get_version(),
-            "trained_samples": int(B * T),
-        }
+        names = ("actor_loss", "critic_loss", "entropy", "approx_kl", "clip_frac")
+        means = torch.stack(metrics).mean(dim=0, dtype=torch.float64)
+        log = dict(zip(names, means.tolist(), strict=True))
+        log["explained_var"] = explained_var
+        return self._finish_update(B * T, log)
