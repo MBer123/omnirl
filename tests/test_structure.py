@@ -39,6 +39,9 @@ class StructureTest(unittest.TestCase):
                 module = importlib.import_module(ALGORITHMS[name])
                 for component in ["Learner", "Memory", "Policy"]:
                     self.assertTrue(hasattr(module, component))
+                learner = module.Learner.__ray_metadata__.modified_class
+                expected_module = f"{ALGORITHMS[name]}.learner"
+                self.assertEqual(learner.learn.__module__, expected_module)
                 self.assertTrue(callable(module.Policy.set_weights))
                 self.assertTrue(callable(module.Policy.choose_action))
                 self.assertTrue(callable(module.Policy.sample_action))

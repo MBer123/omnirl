@@ -75,6 +75,24 @@ class SamplerCollectionTest(unittest.TestCase):
         self.memory.needs_fresh_weights.remote.assert_called_once_with()
         self.sampler.collection.run.assert_called_once()
 
+    def test_sampler_failure_reaches_runner_while_waiting_for_data(self):
+        """Surface rollout failures even when a buffer never becomes ready."""
+        runner = Runner.__new__(Runner)
+        runner.samplers = [Mock()]
+        runner.memories = [Mock()]
+        runner.weight_store = Mock()
+        runner.inflight_updates = deque()
+        runner._start_samplers()
+        task = runner.samplers[0].rollout.remote.return_value
+        results = [[False], RuntimeError("collection failed")]
+        with (
+            patch.object(ray, "get", side_effect=results) as get,
+            patch.object(ray, "wait", return_value=([task], [])),
+            self.assertRaisesRegex(RuntimeError, "collection failed"),
+        ):
+            runner._train_one_step()
+        get.assert_called_with([task])
+
     def test_sampler_initializes_policy_and_collection_from_builders(self):
         policy_builder = Mock()
         collection_builder = Mock()
@@ -91,12 +109,15 @@ class SamplerCollectionTest(unittest.TestCase):
         versions = (-1, None, None, 0, 8, 8, 8)
         side_effect = [{"collection_version": v} for v in versions]
         self.memory.stats.remote.side_effect = side_effect
+        self.store.wait_for_update.remote.side_effect = [1, 2]
         self.memory.can_sample.remote.side_effect = [False] * 6 + [True]
         snapshots = [({"w": 0}, 0), (None, 0), ({"w": 6}, 6), ({"w": 9}, 9)]
         self.sampler._fetch_weights = Mock(side_effect=snapshots)
 
         self.collect_one_fragment()
 
+        waits = self.store.wait_for_update.remote.call_args_list
+        self.assertEqual(waits, [call(0), call(1)])
         expected_queries = [call(self.store, v) for v in (-1, 0, 0, 0)]
         self.assertEqual(self.sampler._fetch_weights.call_args_list, expected_queries)
         expected_loads = [call({"w": 0}, 0), call({"w": 9}, 9)]
@@ -389,7 +410,8 @@ class RecurrentActorCriticTestCase(RecurrentReplayTestCase):
         ):
             torch.manual_seed(37)
             kwargs.setdefault("network_kwargs", network)
-            return learner_class(SCALAR_OBS, action_spec, ckpt_dir=ckpt_dir, **kwargs)
+            kwargs.setdefault("ckpt_dir", ckpt_dir)
+            return learner_class(SCALAR_OBS, action_spec, **kwargs)
 
 
 class RecurrentIMPALATest(RecurrentActorCriticTestCase):
@@ -457,7 +479,9 @@ class RecurrentDDPGTest(RecurrentActorCriticTestCase):
             learner.save_checkpoint()
             restored = learner_class(*args, **options)
             checkpoint = restored.load_checkpoint()
-            for name in ("encoder", "target_encoder", "encoder_optimizer"):
+            encoders = ("encoder", "target_encoder", "encoder_optimizer")
+            critics = ("critic", "target_critic", "critic_optimizer")
+            for name in encoders + critics:
                 expected = getattr(learner, name).state_dict()
                 actual = getattr(restored, name).state_dict()
                 torch.testing.assert_close(actual, expected)
@@ -774,6 +798,27 @@ class HybridSACTest(unittest.TestCase):
 
 
 class RecurrentSACTest(RecurrentActorCriticTestCase):
+    def test_checkpoint_resumes_twin_critics(self):
+        """Restore both critics, their targets and independent optimizer states."""
+        from omnirl.algorithms.off_policy import sac
+
+        self.batch["actions"] = {"action": self.batch["states"]["state"] / 5}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+        ):
+            learner = self.make_learner(sac, ckpt_dir=ckpt_dir)
+            learner.learn(self.batch)
+            learner.save_checkpoint()
+            restored = self.make_learner(sac, ckpt_dir=ckpt_dir)
+            restored.load_checkpoint()
+
+            for name in ("critic_1", "critic_2"):
+                for key in (name, f"target_{name}", f"{name}_optimizer"):
+                    expected = getattr(learner, key).state_dict()
+                    actual = getattr(restored, key).state_dict()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_default_field_temperatures(self):
         from omnirl.algorithms.off_policy import sac
 
@@ -870,6 +915,33 @@ class RecurrentSACTest(RecurrentActorCriticTestCase):
 
 
 class RecurrentTQCTest(RecurrentActorCriticTestCase):
+    def test_checkpoint_resumes_ensemble_and_temperature(self):
+        """Match an uninterrupted update after restoring all trainable components."""
+        from omnirl.algorithms.off_policy import tqc
+
+        self.batch["actions"] = {"action": self.batch["states"]["state"] / 5}
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            torch.random.fork_rng(devices=[]),
+        ):
+            options = dict(ckpt_dir=ckpt_dir, num_critics=2, num_quantiles=4)
+            learner = self.make_learner(tqc, **options)
+            learner.learn(self.batch)
+            learner.save_checkpoint()
+            restored = self.make_learner(tqc, **options)
+            checkpoint = restored.load_checkpoint()
+            self.assertEqual(checkpoint["version"], 1)
+            torch.testing.assert_close(checkpoint["weights"], learner.get_weights())
+
+            with torch.random.fork_rng(devices=[]):
+                expected = learner.learn(self.batch)
+            torch.testing.assert_close(restored.learn(self.batch), expected)
+            torch.testing.assert_close(restored.log_alpha, learner.log_alpha)
+            for name in ("actor", "critics", "target_critics"):
+                actual_state = getattr(restored, name).state_dict()
+                expected_state = getattr(learner, name).state_dict()
+                torch.testing.assert_close(actual_state, expected_state)
+
     def sample_actions(self, actor, successor=False):
         output = self.episode_outputs(actor, successor)
         actions = {}
@@ -974,7 +1046,12 @@ class RuntimeTest(unittest.TestCase):
         del weights_ref
 
         updated_ref = ray.put({"weight": torch.tensor([2.0])})
+        waiters = [store.wait_for_update.remote(0) for _ in range(2)]
         ray.get(store.set.remote([updated_ref], 1))
+        ray.get(waiters, timeout=10)
+
+        # A delayed publication must not replace the newer policy.
+        ray.get(store.set.remote([initial_result["weights_ref"]], 0))
         results = ray.get([store.get.remote(0) for _ in range(2)])
         for result in results:
             self.assertEqual(result["version"], 1)
@@ -1096,6 +1173,12 @@ class RuntimeTest(unittest.TestCase):
 
         with tempfile.NamedTemporaryFile() as checkpoint:
             runner.ckpt_path = checkpoint.name
+            runner._load_checkpoint()
+            initial = ray.get(runner.weight_store.get.remote(0))
+            self.assertEqual(initial["version"], 7)
+
+            # Explicit restores may select an earlier version than the current one.
+            ray.get(runner.weight_store.set.remote([initial_ref], 11))
             runner._load_checkpoint()
 
         result = ray.get(runner.weight_store.get.remote(0))
