@@ -2,10 +2,10 @@ import numpy as np
 
 from omnirl.utils import tree_map
 
-from .base import BaseBuffer
+from .base import TransitionBuffer
 
 
-class ReplayBuffer(BaseBuffer):
+class ReplayBuffer(TransitionBuffer):
     """
     Replay buffer for experience replay.
 
@@ -29,6 +29,7 @@ class ReplayBuffer(BaseBuffer):
         collection_fragment_length: int = 1,
         replay_ratio: float | None = None,
     ):
+        super().__init__(obs_spec, action_spec, (max_size,))
         self.replay_ratio = replay_ratio
         self.unroll_length = collection_fragment_length
         self.batch_size = batch_size
@@ -41,21 +42,6 @@ class ReplayBuffer(BaseBuffer):
         self.replayed_size = 0
         self.last_rollout_size = 0
 
-        self.state_memory = {}
-        self.next_state_memory = {}
-        for name, spec in obs_spec.items():
-            shape = (max_size, *spec["shape"])
-            self.state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
-            self.next_state_memory[name] = np.zeros(shape, dtype=spec["dtype"])
-
-        self.action_memory = {}
-        for name, spec in action_spec.items():
-            shape = (max_size, *spec["shape"])
-            self.action_memory[name] = np.zeros(shape, dtype=spec["dtype"])
-
-        self.reward_memory = np.zeros(max_size, dtype=np.float32)
-        self.terminal_memory = np.zeros(max_size, dtype=np.bool_)
-        self.extra_data_memory = {}
         self.fragment_memory = {}
 
     def _store_fragment_data(self, dones, initial_states):
@@ -96,47 +82,18 @@ class ReplayBuffer(BaseBuffer):
         first_size = end - start
         remaining_size = size - first_size
 
-        # Initialize extra data storage.
-        extra_data = rollout["extra_data"]
-        if self.collected_size == 0:
-            for n, v in extra_data.items():
-                memory = np.empty((self.max_size, *v.shape[2:]), dtype=v.dtype)
-                self.extra_data_memory[n] = memory
-
-        for name, memory in self.state_memory.items():
-            next_memory = self.next_state_memory[name]
-            shape = (count, *memory.shape[1:])
-            states = rollout["states"][name].reshape(shape)[offset:]
-            next_states = rollout["next_states"][name].reshape(shape)[offset:]
-
-            memory[start:end] = states[:first_size]
-            next_memory[start:end] = next_states[:first_size]
+        def store(memory, values):
+            rows = values.reshape(count, *memory.shape[1:])[offset:]
+            memory[start:end] = rows[:first_size]
             if remaining_size:
-                memory[:remaining_size] = states[first_size:]
-                next_memory[:remaining_size] = next_states[first_size:]
+                memory[:remaining_size] = rows[first_size:]
 
-        for name, memory in self.action_memory.items():
-            shape = (count, *memory.shape[1:])
-            actions = rollout["action"][name].reshape(shape)[offset:]
-            memory[start:end] = actions[:first_size]
-            if remaining_size:
-                memory[:remaining_size] = actions[first_size:]
-
-        rewards = rollout["rewards"].reshape(count)[offset:]
-        terminals = rollout["terminals"].reshape(count)[offset:]
-
-        self.reward_memory[start:end] = rewards[:first_size]
-        self.terminal_memory[start:end] = terminals[:first_size]
-
-        if remaining_size:
-            self.reward_memory[:remaining_size] = rewards[first_size:]
-            self.terminal_memory[:remaining_size] = terminals[first_size:]
-        for name, values in extra_data.items():
-            values = values.reshape(count, *values.shape[2:])[offset:]
-            memory = self.extra_data_memory[name]
-            memory[start:end] = values[:first_size]
-            if remaining_size:
-                memory[:remaining_size] = values[first_size:]
+        self._write_transitions(rollout, store)
+        for name, values in rollout["extra_data"].items():
+            if self.collected_size == 0:
+                shape = (self.max_size, *values.shape[2:])
+                self.extra_data_memory[name] = np.empty(shape, dtype=values.dtype)
+            store(self.extra_data_memory[name], values)
 
         self.last_rollout_size = count
         self.collected_size += count
@@ -155,41 +112,14 @@ class ReplayBuffer(BaseBuffer):
 
         steps = self.unroll_length if self.fragment_memory else 1
         samples = self.batch_size // steps
-        batch_per_worker = samples // world_size
-        start = rank * batch_per_worker
-        end = samples if rank == world_size - 1 else start + batch_per_worker
-        size = end - start
-
-        indices, sample_info = self._sample(size)
+        start, end = self._batch_range(samples, rank, world_size)
+        indices, sample_info = self._sample(end - start)
         if self.fragment_memory:
             fields = tree_map(lambda array: array[indices], self.fragment_memory)
             sample_info.update(fields)
             indices = indices[:, None] * steps + np.arange(steps)
 
-        states = {}
-        next_states = {}
-        for name in self.state_memory:
-            states[name] = self.state_memory[name][indices]
-            next_states[name] = self.next_state_memory[name][indices]
-
-        actions = {}
-        for name, memory in self.action_memory.items():
-            actions[name] = memory[indices]
-
-        extra_data = {}
-        for name, memory in self.extra_data_memory.items():
-            extra_data[name] = memory[indices]
-
-        batch = {
-            "states": states,
-            "actions": actions,
-            "rewards": self.reward_memory[indices],
-            "next_states": next_states,
-            "terminals": self.terminal_memory[indices],
-            **sample_info,
-            **extra_data,
-        }
-        return batch
+        return self._read_transitions(indices, sample_info)
 
     def on_learn(self, train_infos):
         """Update internal state after the learner finishes one training step."""
@@ -197,17 +127,16 @@ class ReplayBuffer(BaseBuffer):
 
     def ready(self, extra_credit=0):
         """Require stored samples and credit for a batch plus the extra margin."""
-        batch_ok = self.available_size >= self.batch_size
-        warmup_ok = self.collected_size >= self.warmup_size
+        if self.available_size < self.batch_size:
+            return False
+        if self.collected_size < self.warmup_size:
+            return False
+        if self.replay_ratio is None:
+            return True
 
-        prefill_size = max(self.batch_size, self.warmup_size)
-        new_samples = max(0, self.collected_size - prefill_size)
-        budget_ok = True
-        if self.replay_ratio is not None:
-            replay_budget = self.replay_ratio * new_samples
-            required_size = self.batch_size + extra_credit
-            budget_ok = self.replayed_size + required_size <= replay_budget
-        return batch_ok and warmup_ok and budget_ok
+        prefill = max(self.batch_size, self.warmup_size)
+        budget = self.replay_ratio * (self.collected_size - prefill)
+        return self.replayed_size + self.batch_size + extra_credit <= budget
 
     def needs_backpressure(self):
         """Enable the sampler's existing admission check only for rate control."""
