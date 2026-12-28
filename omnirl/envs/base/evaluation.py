@@ -2,6 +2,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
+from omnirl.utils import batch_dicts
+
 
 class BaseEvaluationLoop(ABC):
     """
@@ -24,6 +26,13 @@ class BaseEvaluationLoop(ABC):
     ) -> None:
         """Initialize the evaluation loop inside the evaluator."""
         raise NotImplementedError
+
+    @staticmethod
+    def _choose_actions(policy, observations, states):
+        """Run one policy inference for the environments still being evaluated."""
+        batch = batch_dicts(observations)
+        decision = policy.choose_action(batch, hidden_states=states)
+        return decision["env_action"], decision.get("hidden_states")
 
     @abstractmethod
     def run(self, policy: Any, num_episodes_per_env: int) -> dict:

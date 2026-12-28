@@ -122,6 +122,8 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                     np.testing.assert_array_equal(log_probs, expected_log_probs)
                     np.testing.assert_array_equal(hidden_state, expected_hidden)
                     self.assertEqual(policy.sample_action.call_count, 2)
+                    for call in policy.sample_action.call_args_list:
+                        self.assertIsNone(call.kwargs["hidden_states"])
 
     def test_recurrent_dqn_collection_resets_only_finished_envs(self):
         builder = partial(EnvAdapter, id="CartPole-v1")
@@ -446,7 +448,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                         env.step.side_effect = steps
                         envs.append(env)
 
-                    def choose_action(observations):
+                    def choose_action(observations, hidden_states=None):
                         actions = observations["state"][:, 0].astype(np.int64)
                         if is_continuous:
                             actions = np.stack((actions, -actions), axis=-1)
@@ -472,6 +474,7 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
                     calls = policy.choose_action.call_args_list
                     self.assertEqual(len(calls), len(expected_batches))
                     for call, expected in zip(calls, expected_batches):
+                        self.assertIsNone(call.kwargs["hidden_states"])
                         batch = call.args[0]["state"]
                         np.testing.assert_array_equal(batch[:, 0], expected)
                     policy.sample_action.assert_not_called()

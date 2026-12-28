@@ -18,12 +18,7 @@ class EnvAdapter(BaseEnvAdapter):
         **kwargs: Additional options passed to gym.make.
     """
 
-    def __init__(
-        self,
-        id: str,
-        one_hot_observation: bool = False,
-        **kwargs: Any,
-    ):
+    def __init__(self, id: str, one_hot_observation: bool = False, **kwargs: Any):
         env = gym.make(id, **kwargs)
 
         # Support integer Box observations used by JAX CliffWalking

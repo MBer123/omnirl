@@ -45,23 +45,11 @@ class EvaluationLoop(BaseEvaluationLoop):
         states = None
         for i in active:
             observation, _ = self.envs[i].reset()
-            observations[i] = {}
-            for name, value in observation.items():
-                observations[i][name] = np.array(value, copy=True)
+            observations[i] = {k: np.copy(v) for k, v in observation.items()}
 
         while active:
             active_obs = [observations[i] for i in active]
-            batch = {}
-            for name in active_obs[0]:
-                batch[name] = np.asarray([obs[name] for obs in active_obs])
-
-            if states is None:
-                decision = policy.choose_action(batch)
-            else:
-                decision = policy.choose_action(batch, hidden_states=states)
-
-            actions = decision["env_action"]
-            states = decision.get("hidden_states")
+            actions, states = self._choose_actions(policy, active_obs, states)
             done_envs = []
             for row, i in enumerate(active):
                 env = self.envs[i]
@@ -76,9 +64,7 @@ class EvaluationLoop(BaseEvaluationLoop):
                     if remaining[i]:
                         observation, _ = env.reset()
                         done_envs.append(row)
-                observations[i] = {}
-                for name, value in observation.items():
-                    observations[i][name] = np.array(value, copy=True)
+                observations[i] = {k: np.copy(v) for k, v in observation.items()}
 
             if states is not None and done_envs:
                 states = policy.reset_hidden_states(states, rows=done_envs)

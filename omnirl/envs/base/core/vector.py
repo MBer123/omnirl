@@ -8,6 +8,8 @@ from typing import Any
 
 import numpy as np
 
+from omnirl.utils import batch_dicts
+
 
 class BaseVectorEnv(ABC):
     """Interact with a batch of environments in a fixed order."""
@@ -33,14 +35,6 @@ class BaseVectorEnv(ABC):
         raise NotImplementedError
 
     @staticmethod
-    def _batch_observations(observations):
-        """Stack each observation field along the environment axis."""
-        batch = {}
-        for name in observations[0]:
-            batch[name] = np.asarray([obs[name] for obs in observations])
-        return batch
-
-    @staticmethod
     def _batch_infos(infos):
         """Group info values by key and environment index."""
         if not any(infos):
@@ -53,6 +47,17 @@ class BaseVectorEnv(ABC):
                     batch[key] = [None] * len(infos)
                 batch[key][i] = value
         return batch
+
+    def _batch_steps(self, results):
+        """Combine step results while keeping termination and truncation separate."""
+        observations, rewards, terminated, truncated, infos = zip(*results, strict=True)
+        return (
+            batch_dicts(observations),
+            np.asarray(rewards),
+            np.asarray(terminated, dtype=bool),
+            np.asarray(truncated, dtype=bool),
+            self._batch_infos(infos),
+        )
 
 
 class SyncVectorEnv(BaseVectorEnv):
@@ -81,7 +86,7 @@ class SyncVectorEnv(BaseVectorEnv):
             observations.append(obs)
             infos.append(info)
 
-        return self._batch_observations(observations), self._batch_infos(infos)
+        return batch_dicts(observations), self._batch_infos(infos)
 
     def step(self, actions):
         """Return the observations and outcomes of the current step."""
@@ -95,14 +100,7 @@ class SyncVectorEnv(BaseVectorEnv):
                 action = {name: values[i] for name, values in actions.items()}
                 results.append(env.step(action))
 
-        observations, rewards, terminated, truncated, infos = zip(*results, strict=True)
-        return (
-            self._batch_observations(observations),
-            np.asarray(rewards),
-            np.asarray(terminated, dtype=bool),
-            np.asarray(truncated, dtype=bool),
-            self._batch_infos(infos),
-        )
+        return self._batch_steps(results)
 
     def close(self):
         """Close all environments."""
@@ -190,13 +188,9 @@ class AsyncVectorEnv(BaseVectorEnv):
             env_seed = None if seed is None else seed + int(i)
             payloads.append({"seed": env_seed, **kwargs})
 
-        observations = []
-        infos = []
-        for obs, info in self._request("reset", indices, payloads):
-            observations.append(obs)
-            infos.append(info)
-
-        return self._batch_observations(observations), self._batch_infos(infos)
+        results = self._request("reset", indices, payloads)
+        observations, infos = zip(*results, strict=True)
+        return batch_dicts(observations), self._batch_infos(infos)
 
     def step(self, actions):
         """Step all environments in parallel and return results in index order."""
@@ -207,14 +201,7 @@ class AsyncVectorEnv(BaseVectorEnv):
             payloads.append(action)
 
         results = self._request("step", indices, payloads)
-        observations, rewards, terminated, truncated, infos = zip(*results, strict=True)
-        return (
-            self._batch_observations(observations),
-            np.asarray(rewards),
-            np.asarray(terminated, dtype=bool),
-            np.asarray(truncated, dtype=bool),
-            self._batch_infos(infos),
-        )
+        return self._batch_steps(results)
 
     def close(self):
         """Close all environments and wait for their processes to exit."""

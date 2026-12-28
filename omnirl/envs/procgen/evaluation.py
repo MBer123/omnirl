@@ -76,17 +76,7 @@ class EvaluationLoop(BaseEvaluationLoop):
 
                 while active:
                     active_obs = [observations[i] for i in active]
-                    batch = {}
-                    for name in active_obs[0]:
-                        batch[name] = np.asarray([obs[name] for obs in active_obs])
-
-                    if states is None:
-                        decision = policy.choose_action(batch)
-                    else:
-                        decision = policy.choose_action(batch, hidden_states=states)
-
-                    actions = decision["env_action"]
-                    states = decision.get("hidden_states")
+                    actions, states = self._choose_actions(policy, active_obs, states)
 
                     rows = []
                     for row, i in enumerate(active):

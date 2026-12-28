@@ -186,7 +186,8 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         second = EvaluationLoop(builder, seed=2002, **kwargs)
         policy = Mock()
 
-        def choose_action(observations):
+        def choose_action(observations, hidden_states=None):
+            self.assertIsNone(hidden_states)
             states = observations["state"]
             self.assertEqual(states.shape[1:], (2, 3, 6))
             self.assertEqual(states.dtype, np.uint8)
@@ -237,7 +238,7 @@ class ProcgenEnvironmentTest(unittest.TestCase):
         calls = policy.choose_action.call_args_list
         self.assertEqual(len(calls), 8)
         for i, levels in enumerate(([11, 13], [11, 13], [21], [21])):
-            self.assertNotIn("hidden_states", calls[2 * i].kwargs)
+            self.assertIsNone(calls[2 * i].kwargs["hidden_states"])
             expected = torch.tensor(levels, dtype=torch.float32).view(1, -1, 1)
             states = calls[2 * i + 1].kwargs["hidden_states"]
             torch.testing.assert_close(states, (expected, -expected))

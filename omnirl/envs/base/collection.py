@@ -31,6 +31,12 @@ class BaseCollectionLoop(ABC):
         """Initialize the collection loop inside the sampler."""
         raise NotImplementedError
 
+    @staticmethod
+    def _sample_action(policy, observations, states):
+        """Sample actions and return the full decision and updated hidden states."""
+        decision = policy.sample_action(observations, hidden_states=states)
+        return decision, decision.get("hidden_states")
+
     @abstractmethod
     def run(self, policy: Any, num_steps: int) -> dict:
         """Return a rollout with leading [num_envs, num_steps] dimensions."""
@@ -96,12 +102,7 @@ class GymnasiumCollectionLoop(BaseCollectionLoop):
             states = self.hidden_states
             if step == 0 and states is not None:
                 initial_states = tree_map(self._snapshot_hidden_state, states)
-            if states is None:
-                decision = policy.sample_action(observations)
-            else:
-                decision = policy.sample_action(observations, hidden_states=states)
-
-            states = decision.get("hidden_states")
+            decision, states = self._sample_action(policy, observations, states)
             if step == 0 and states is not None and initial_states is None:
                 template = tree_map(lambda state: state.detach().clone(), states)
                 initial = policy.reset_hidden_states(template)
