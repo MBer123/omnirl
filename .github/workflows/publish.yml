@@ -1,0 +1,107 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Historical release tag
+        type: choice
+        required: true
+        options:
+          - v1.5.0
+          - v1.6.0
+      publish:
+        description: Publish to PyPI after checking the build
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release commit
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify the release tag, commit and project version
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              commits = {
+                  "v1.5.0": "8589697dd13afdc12648d0f5b4417e3912279238",
+                  "v1.6.0": "305531f57ce71ab9c2cce3eb7d3ba65ee063d04e",
+              }
+              if tag not in commits or os.environ["COMMIT"] != commits[tag]:
+                  raise SystemExit(f"Unexpected historical release commit for {tag!r}")
+
+          project = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]
+          if project["name"] != "omnirl-framework":
+              raise SystemExit("Unexpected project name")
+          version = project["version"]
+          if not re.fullmatch(r"(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}", version):
+              raise SystemExit(f"Expected a stable X.Y.Z version, got {version!r}")
+          if tag != f"v{version}":
+              raise SystemExit(f"Expected tag v{version}, got {tag!r}")
+          PY
+
+      - name: Build and check both distributions
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Save the distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'release' || inputs.publish
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/omnirl-framework/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the checked distributions
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: distributions
+          path: dist/
+
+      - name: Publish with Trusted Publishing
+        # pypa/gh-action-pypi-publish v1.14.3
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          attestations: true
