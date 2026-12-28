@@ -16,7 +16,7 @@ class Evaluator:
         policy_builder: Callable that builds a policy on the given device.
         evaluation_builder: Callable that builds the evaluation loop in this worker.
         num_episodes_per_env: Number of episodes per environment during evaluation.
-        device: Torch device to run the policy on.
+        device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
     """
 

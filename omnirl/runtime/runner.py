@@ -144,19 +144,19 @@ class Runner:
         # Initialize learner
         self.learners = []
         for i in range(num_learners):
-            learner_device, options = self.resources.get_allocation("learner", i)
-            self.learners.append(
-                agent.Learner.options(**options).remote(
-                    network_kwargs=network_kwargs,
-                    ckpt_dir=ckpt,
-                    device=learner_device,
-                    seed=learner_seed,
-                    rank=i,
-                    world_size=num_learners,
-                    **env_spec,
-                    **learner_kwargs,
-                )
+            device, options = self.resources.get_allocation("learner", i)
+            learner = agent.Learner.options(**options)
+            worker = learner.remote(
+                network_kwargs=network_kwargs,
+                ckpt_dir=ckpt,
+                device=device,
+                seed=learner_seed,
+                rank=i,
+                world_size=num_learners,
+                **env_spec,
+                **learner_kwargs,
             )
+            self.learners.append(worker)
         self.learner = self.learners[0]
         if eval_model is not None:
             ray.get(self.learner.load_model.remote(eval_model))
@@ -190,15 +190,14 @@ class Runner:
                 vector_mode=vector_mode,
                 **collection_kwargs,
             )
-            self.samplers.append(
-                Sampler.options(**options).remote(
-                    policy_builder=policy_builder,
-                    collection_builder=collection_builder,
-                    collection_fragment_length=collection_fragment_length,
-                    device=device,
-                    seed=seed,
-                )
+            sampler = Sampler.options(**options).remote(
+                policy_builder=policy_builder,
+                collection_builder=collection_builder,
+                collection_fragment_length=collection_fragment_length,
+                device=device,
+                seed=seed,
             )
+            self.samplers.append(sampler)
 
         # Initialize evaluators
         self.evaluators = []
@@ -213,15 +212,14 @@ class Runner:
                 num_envs=num_envs_per_evaluator,
                 **evaluation_kwargs,
             )
-            self.evaluators.append(
-                Evaluator.options(**options).remote(
-                    policy_builder=policy_builder,
-                    evaluation_builder=evaluation_builder,
-                    num_episodes_per_env=num_episodes_per_env,
-                    device=device,
-                    seed=seed,
-                )
+            evaluator = Evaluator.options(**options).remote(
+                policy_builder=policy_builder,
+                evaluation_builder=evaluation_builder,
+                num_episodes_per_env=num_episodes_per_env,
+                device=device,
+                seed=seed,
             )
+            self.evaluators.append(evaluator)
 
         # Initialize training configuration
         self.max_updates = max_updates
@@ -278,15 +276,10 @@ class Runner:
             runner_kwargs.update(runtime.get(role, {}))
 
         # Load seed arguments
-        seed_param = runtime.get("seed", {})
-        seed_mapping = {
-            "learner": "learner_seed",
-            "sampler": "sampler_seed",
-            "evaluator": "evaluator_seed",
-        }
-        for src_key, dst_key in seed_mapping.items():
-            if src_key in seed_param:
-                runner_kwargs[dst_key] = seed_param[src_key]
+        seeds = runtime.get("seed", {})
+        for role in ("learner", "sampler", "evaluator"):
+            if role in seeds:
+                runner_kwargs[f"{role}_seed"] = seeds[role]
 
         return cls(**runner_kwargs)
 
@@ -329,16 +322,19 @@ class Runner:
             results = ray.get(remote)[0]
 
             self.version = results["version"]
-            weights_ref = ray.put(results["weights"])
-            ray.get(self.weight_store.set.remote([weights_ref], self.version))
+            refs = [ray.put(results["weights"])]
+            update = self.weight_store.set.remote(refs, self.version, restore=True)
+            ray.get(update)
 
             self._log_str("RESUME FROM CHECKPOINT")
 
     def _start_samplers(self):
         """Launch asynchronous rollout tasks on all sampler actors."""
+        self.rollouts = []
         for i, sampler in enumerate(self.samplers):
             memory = self.memories[i % len(self.memories)]
-            sampler.rollout.remote(memory, self.weight_store)
+            task = sampler.rollout.remote(memory, self.weight_store)
+            self.rollouts.append(task)
 
     def _start_evaluators(self, is_train=True):
         """Run evaluators in parallel and aggregate evaluation metrics."""
@@ -402,7 +398,12 @@ class Runner:
         if not self.inflight_updates:
             ready = ray.get([memory.ready.remote() for memory in self.memories])
             if not all(ready):
-                time.sleep(0.01)
+                if self.rollouts:
+                    finished, _ = ray.wait(self.rollouts, timeout=0.001)
+                    if finished:
+                        ray.get(finished)
+                else:
+                    time.sleep(0.01)
                 return
 
         while self._can_submit():
@@ -443,37 +444,27 @@ class Runner:
 
         sampler_fps = (collected_data - self.last_collected_data) / dt
         learner_fps = (self.trained_samples - self.last_trained_samples) / dt
-
-        groups = [
-            (
-                "time/",
-                {
-                    "updates": f"{self.version} / {self.max_updates}",
-                    "wall_time": str(timedelta(seconds=int(wall_time))),
-                    "collected_samples": collected_data,
-                    "trained_samples": self.trained_samples,
-                    "sampler_fps": int(sampler_fps),
-                    "learner_fps": int(learner_fps),
-                },
-            ),
-            ("train/", self.latest_train_info),
-            ("eval/", self.latest_eval_info),
-        ]
-
+        metrics = {
+            "wall_time": wall_time,
+            "updates": self.version,
+            "collected_samples": collected_data,
+            "trained_samples": self.trained_samples,
+            "sampler_fps": sampler_fps,
+            "learner_fps": learner_fps,
+        }
+        display = {
+            "updates": f"{self.version} / {self.max_updates}",
+            "wall_time": str(timedelta(seconds=int(wall_time))),
+            "collected_samples": collected_data,
+            "trained_samples": self.trained_samples,
+            "sampler_fps": int(sampler_fps),
+            "learner_fps": int(learner_fps),
+        }
+        train = self.latest_train_info
+        evaluation = self.latest_eval_info
+        groups = [("time/", display), ("train/", train), ("eval/", evaluation)]
         self._log_groups(groups)
-
-        self.fw.write(
-            {
-                "wall_time": wall_time,
-                "updates": self.version,
-                "collected_samples": collected_data,
-                "trained_samples": self.trained_samples,
-                "sampler_fps": sampler_fps,
-                "learner_fps": learner_fps,
-                **self.latest_eval_info,
-                **self.latest_train_info,
-            }
-        )
+        self.fw.write({**metrics, **evaluation, **train})
 
         self.last_log_time = log_start
         self.last_collected_data = collected_data

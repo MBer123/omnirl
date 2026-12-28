@@ -18,7 +18,7 @@ class Sampler:
         policy_builder: Callable that builds a policy on the given device.
         collection_builder: Callable that builds the collection loop in this worker.
         collection_fragment_length: Number of steps collected per environment.
-        device: Torch device to run the policy on.
+        device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
     """
 
@@ -72,12 +72,13 @@ class Sampler:
         if self.version >= 0 and ray.get(memory.can_sample.remote(self.version)):
             return True
 
+        observed = self.version
         while True:
             stats = ray.get(memory.stats.remote())
             required_version = stats["collection_version"]
             if required_version is not None:
                 break
-            time.sleep(0.001)
+            observed = ray.get(weight_store.wait_for_update.remote(observed))
 
         if self.version >= 0 and self.version >= required_version:
             return False
