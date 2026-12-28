@@ -1,9 +1,7 @@
 """Observation encoders used by actor and critic networks."""
 
-from .cnn import CNN
-from .impala_cnn import ImpalaCNN
-from .lstm import LSTM
+from .cnn import CNN, ImpalaCNN, ResNet
 from .mlp import MLP
-from .resnet import ResNet
+from .rnn import LSTM
 
 __all__ = ["CNN", "ImpalaCNN", "LSTM", "MLP", "ResNet"]

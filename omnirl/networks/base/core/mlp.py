@@ -12,11 +12,7 @@ class MLP(nn.Sequential):
 
     recurrent = False
 
-    def __init__(
-        self,
-        input_dim: int,
-        mlp_hidden_dims: tuple[int, ...] = (256, 256),
-    ):
+    def __init__(self, input_dim: int, mlp_hidden_dims: tuple[int, ...] = (256, 256)):
         layers = []
         in_dim = input_dim
         for out_dim in mlp_hidden_dims:
