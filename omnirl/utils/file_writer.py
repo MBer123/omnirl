@@ -11,32 +11,26 @@ class _CSVStream:
     """
 
     def __init__(self, path: str):
-        self.fieldnames = None
         self.writer = None
-
-        file_exists = os.path.exists(path)
-        file_nonempty = file_exists and os.path.getsize(path) > 0
-        if file_nonempty:
+        fieldnames = None
+        if os.path.exists(path) and os.path.getsize(path):
             with open(path, "r", newline="", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                self.fieldnames = list(reader.fieldnames or [])
+                fieldnames = csv.DictReader(f).fieldnames
 
         self.f = open(path, "a", newline="", encoding="utf-8")
-        if self.fieldnames:
-            self.writer = csv.DictWriter(self.f, self.fieldnames, extrasaction="ignore")
+        if fieldnames:
+            self.writer = csv.DictWriter(self.f, fieldnames, extrasaction="ignore")
 
     def write(self, row):
         """Write one row of metrics into the CSV file."""
         if not row:
             return
 
-        clean_row = {k: v for k, v in row.items()}
-        if self.fieldnames is None:
-            self.fieldnames = list(clean_row.keys())
-            self.writer = csv.DictWriter(self.f, self.fieldnames, extrasaction="ignore")
+        if self.writer is None:
+            self.writer = csv.DictWriter(self.f, list(row), extrasaction="ignore")
             self.writer.writeheader()
 
-        self.writer.writerow({k: clean_row.get(k, "") for k in self.fieldnames})
+        self.writer.writerow(row)
         self.f.flush()
 
     def close(self):

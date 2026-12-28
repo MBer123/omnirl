@@ -1,6 +1,6 @@
 import argparse
-import importlib
 import os
+from importlib import import_module
 
 import yaml
 
@@ -19,11 +19,6 @@ def load_yaml(path):
     """Load a YAML file and return its parsed configuration."""
     with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
-
-
-def import_module(module_path):
-    """Import and return a Python module from its module path."""
-    return importlib.import_module(module_path)
 
 
 def parse_args():
