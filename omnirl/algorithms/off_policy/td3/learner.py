@@ -125,8 +125,7 @@ class Learner(DeterministicLearner):
             next_q1 = self.target_critic_1(next_states, action=next_actions).view(-1)
             next_q2 = self.target_critic_2(next_states, action=next_actions).view(-1)
             next_q = torch.min(next_q1, next_q2)
-            next_q[terminals] = 0.0
-            target = rewards + self.gamma * next_q
+            target = self._td_target(batch, rewards, terminals, next_q)
 
         # Q(s, a) predicted by online network
         q1 = self.train_critic_1(states, action=actions).view(-1)

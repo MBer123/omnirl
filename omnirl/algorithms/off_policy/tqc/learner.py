@@ -151,11 +151,10 @@ class Learner(SoftActorCriticLearner):
                 next_quantiles = next_quantiles[..., :-num_drop]
 
             alpha = self.log_alpha.exp().unsqueeze(-1)
-            soft_next_quantiles = next_quantiles - next_logs @ alpha
+            soft_next = next_quantiles - next_logs @ alpha
 
             # Compute target values
-            soft_next_quantiles[terminals] = 0.0
-            target_quantiles = rewards + self.gamma * soft_next_quantiles
+            target_quantiles = self._td_target(batch, rewards, terminals, soft_next)
 
         # Average the quantile regression loss across critics
         losses = []

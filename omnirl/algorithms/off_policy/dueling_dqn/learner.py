@@ -38,8 +38,7 @@ class Learner(DQNLearner):
         # Select successor actions online and evaluate them on the target network
         next_actions = next_online.argmax(dim=-1, keepdim=True)
         next_q = next_target.gather(-1, next_actions).squeeze(-1)
-        next_q[terminals] = 0.0
-        target = rewards + self.gamma * next_q
+        target = self._td_target(batch, rewards, terminals, next_q)
         predicted = values.gather(-1, actions[..., None]).squeeze(-1)
 
         loss = F.smooth_l1_loss(predicted, target)

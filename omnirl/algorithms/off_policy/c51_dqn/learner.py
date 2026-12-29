@@ -77,12 +77,9 @@ class Learner(DQNLearner):
         self.delta_z = (v_max - v_min) / (num_atoms - 1)
         self.support = torch.linspace(v_min, v_max, num_atoms, device=self.device)
 
-    def _projection(self, next_dist, rewards, terminals):
+    def _projection(self, next_dist, rewards, discounts):
         """Project Bellman-updated distribution onto fixed C51 support."""
-        rewards = rewards.unsqueeze(1)
-        non_terminal = (~terminals).float().unsqueeze(1)
-
-        tz = rewards + self.gamma * non_terminal * self.support.unsqueeze(0)
+        tz = rewards[:, None] + discounts[:, None] * self.support
         tz = tz.clamp(self.v_min, self.v_max)
 
         b = ((tz - self.v_min) / self.delta_z).clamp(0, self.support.numel() - 1)
@@ -121,7 +118,9 @@ class Learner(DQNLearner):
             next_dist = next_q_probabilities[batch_indices, next_actions]
 
             # Bellman projection
-            target_dist = self._projection(next_dist, rewards, terminals)
+            rewards, discounts, next_dist = self._n_step(batch, rewards, next_dist)
+            discounts = discounts * (~terminals).float()
+            target_dist = self._projection(next_dist, rewards, discounts)
 
         # Online network logits for current states
         action_logits = q_logits[batch_indices, actions]

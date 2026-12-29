@@ -57,8 +57,7 @@ class Learner(DeterministicLearner):
         with torch.no_grad():
             # Compute target values using the target network
             q_next = self.target_critic(next_states, action=next_actions).view(-1)
-            q_next[terminals] = 0.0
-            target = rewards + self.gamma * q_next
+            target = self._td_target(batch, rewards, terminals, q_next)
 
         # Q(s, a) predicted by online network
         q = self.train_critic(states, action=actions).view(-1)

@@ -12,6 +12,7 @@ class ReplayBuffer(TransitionBuffer):
     Args:
         obs_spec: Shape and data type of each observation field.
         action_spec: Shape and data type of each named action field.
+        n_step: Maximum return horizon within each episode and fragment.
         batch_size: Mini-batch size sampled from the buffer.
         warmup_size: Minimum number of transitions required before training.
         max_size: Maximum number of replay transitions stored in the buffer.
@@ -23,6 +24,7 @@ class ReplayBuffer(TransitionBuffer):
         self,
         obs_spec: dict,
         action_spec: dict,
+        n_step: int = 1,
         batch_size: int = 64,
         warmup_size: int = 0,
         max_size: int = 1000000,
@@ -30,6 +32,7 @@ class ReplayBuffer(TransitionBuffer):
         replay_ratio: float | None = None,
     ):
         super().__init__(obs_spec, action_spec, (max_size,))
+        self.n_step = n_step
         self.replay_ratio = replay_ratio
         self.unroll_length = collection_fragment_length
         self.batch_size = batch_size
@@ -68,8 +71,32 @@ class ReplayBuffer(TransitionBuffer):
 
         tree_map(store, self.fragment_memory, fields)
 
+    def _prepare_n_step(self, rollout):
+        """Update the rollout in place up to each episode or fragment boundary."""
+        rewards = rollout["rewards"]
+        dones = rollout["dones"]
+        rows, steps = np.indices(rewards.shape, dtype=np.int32)
+        end = steps.copy()
+
+        future_rewards = np.empty((*rewards.shape, self.n_step - 1), dtype=np.float32)
+        for offset in range(self.n_step - 1):
+            advance = (end < rewards.shape[1] - 1) & ~dones[rows, end]
+            end += advance
+            future_rewards[..., offset] = np.where(advance, rewards[rows, end], 0)
+
+        rollout["extra_data"]["future_rewards"] = future_rewards
+        rollout["extra_data"]["n_steps"] = end - steps + 1
+        rollout["terminals"] = rollout["terminals"][rows, end]
+
+        if rollout.get("initial_hidden_states") is None:
+            items = rollout["next_states"].items()
+            rollout["next_states"] = {name: obs[rows, end] for name, obs in items}
+
     def add(self, rollout):
         """Store a rollout with leading [num_envs, num_steps] dimensions."""
+        if self.n_step > 1:
+            self._prepare_n_step(rollout)
+
         initial_states = rollout.get("initial_hidden_states")
         if initial_states is not None:
             self._store_fragment_data(rollout["dones"], initial_states)
@@ -173,6 +200,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
     Args:
         obs_spec: Shape and data type of each observation field.
         action_spec: Shape and data type of each named action field.
+        n_step: Maximum return horizon within each episode and fragment.
         alpha: Priority exponent alpha=0 reduces to uniform replay.
         beta: Initial importance-sampling exponent.
         beta_anneal_steps: Number of learner updates used to anneal beta.
@@ -187,6 +215,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self,
         obs_spec: dict,
         action_spec: dict,
+        n_step: int = 1,
         alpha: float = 0.6,
         beta: float = 0.4,
         beta_anneal_steps: int = 1000000,
@@ -199,6 +228,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         super().__init__(
             obs_spec=obs_spec,
             action_spec=action_spec,
+            n_step=n_step,
             batch_size=batch_size,
             warmup_size=warmup_size,
             max_size=max_size,

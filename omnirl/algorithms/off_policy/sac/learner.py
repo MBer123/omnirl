@@ -82,8 +82,7 @@ class Learner(SoftActorCriticLearner):
             soft_next_v = expected_q - next_logs @ alpha
 
             # Compute target values
-            soft_next_v[terminals] = 0.0
-            target = rewards + self.gamma * soft_next_v
+            target = self._td_target(batch, rewards, terminals, soft_next_v)
 
         # Q(s, a) predicted by online network
         q1 = self.train_critic_1(states, action=actions)

@@ -31,8 +31,7 @@ class Learner(DQNLearner):
         states, actions, rewards, next_states, terminals = self._prepare_batch(batch)
         values, next_values, _ = self._q_values(states, next_states, batch)
         next_q = next_values.amax(dim=-1)
-        next_q[terminals] = 0.0
-        target = rewards + self.gamma * next_q
+        target = self._td_target(batch, rewards, terminals, next_q)
         predicted = values.gather(-1, actions[..., None]).squeeze(-1)
 
         loss = F.smooth_l1_loss(predicted, target)

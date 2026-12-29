@@ -110,8 +110,8 @@ class IntegrationTest(unittest.TestCase):
             with self.subTest(num_envs=num_envs, fragment_length=fragment_length):
                 self.run_updates(dqn, agent_config, num_envs, fragment_length)
 
-        agent_config["memory"]["replay_ratio"] = 2
-        train_kwargs = {"num_envs": 2, "num_buffers": 2, "max_updates": 2}
+        agent_config["memory"].update(replay_ratio=2, n_step=3)
+        train_kwargs = dict(num_envs=2, fragment_length=3, num_buffers=2, max_updates=2)
         for agent in (dqn, per_dqn):
             with self.subTest(agent=agent.__name__, num_buffers=2):
                 trained_samples = self.run_updates(agent, agent_config, **train_kwargs)

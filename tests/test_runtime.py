@@ -232,6 +232,53 @@ class BufferRoutingTest(unittest.TestCase):
         self.assertEqual((first_info["version"], second_info["version"]), (7, 7))
 
 
+class NStepReplayTest(unittest.TestCase):
+    def test_learners_match_precomputed_three_step_returns(self):
+        from omnirl.algorithms.off_policy import c51_dqn, ddqn, dqn, dueling_dqn
+        from omnirl.algorithms.off_policy import ddpg, per_dqn, qr_dqn, sac, td3, tqc
+
+        discrete = (dqn, ddqn, dueling_dqn, per_dqn, c51_dqn, qr_dqn)
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
+        actor_critic = {"actor": mlp, "critic": mlp}
+        states = np.arange(4, dtype=np.float32).reshape(4, 1)
+        returns = np.array([2.75, 4.5, 5, 4], dtype=np.float32)
+        future = np.array([[2, 3], [3, 4], [4, 0], [0, 0]], dtype=np.float32)
+        settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
+        for agent in (*discrete, ddpg, td3, sac, tqc):
+            with (
+                self.subTest(agent=agent.__name__),
+                tempfile.TemporaryDirectory() as ckpt_dir,
+                torch.random.fork_rng(devices=[]),
+                patch.multiple(torch, **settings),
+            ):
+                spec = DISCRETE if agent in discrete else CONTINUOUS
+                network = mlp if agent in discrete else actor_critic
+                actions = np.arange(4) % 2 if agent in discrete else states / 4
+                batch = {
+                    "states": {"state": states},
+                    "actions": {"action": actions},
+                    "next_states": {"state": np.minimum(states + 3, 4)},
+                    "terminals": np.array([False, True, True, True]),
+                }
+                if agent is per_dqn:
+                    batch["weights"] = np.ones(4, dtype=np.float32)
+                    batch["indices"] = np.arange(4)
+                    batch["generations"] = np.ones(4, dtype=np.int64)
+
+                learner_class = agent.Learner.__ray_metadata__.modified_class
+                args = (SCALAR_OBS, spec, network, ckpt_dir)
+                torch.manual_seed(47)
+                reference = learner_class(*args, gamma=0.5**3)
+                expected = reference.learn({**batch, "rewards": returns})
+
+                batch["rewards"] = np.arange(1, 5, dtype=np.float32)
+                batch["future_rewards"] = future
+                batch["n_steps"] = np.array([3, 3, 2, 1], dtype=np.int32)
+                torch.manual_seed(47)
+                learner = learner_class(*args, gamma=0.5)
+                torch.testing.assert_close(learner.learn(batch), expected)
+
+
 class RecurrentReplayTestCase(unittest.TestCase):
     def setUp(self):
         states = np.array([[1, -3, -2], [-4, 0.5, 4]], dtype=np.float32)
@@ -352,6 +399,26 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                     memory.on_learn([feedback])
                     expected = priorities.max(axis=1) + 1e-6
                     np.testing.assert_allclose(memory.priority_memory, expected)
+
+    def test_n_step_targets_use_the_last_successor_in_each_window(self):
+        from omnirl.algorithms.off_policy import dqn
+
+        learner = self.make_learner(dqn, gamma=0.5)
+        self.batch["n_steps"] = np.array([[1, 2, 1], [2, 1, 1]], dtype=np.int32)
+        future = [[[0], [2], [0]], [[2], [0], [0]]]
+        self.batch["future_rewards"] = np.array(future, dtype=np.float32)
+        self.batch["terminals"][1, 0] = True
+
+        returns = torch.tensor([0.0, 0.0, 2.0, 2.0, 2.0, -1.0])
+        discounts = torch.tensor([0.5, 0.25, 0.5, 0.0, 0.0, 0.5])
+        endpoints = [0, 2, 2, 4, 4, 5]
+        with torch.no_grad():
+            following = self.episode_outputs(learner.q_target, successor=True)
+            targets = returns + discounts * following[endpoints].amax(dim=-1)
+
+        actions = self.batch["actions"]["action"].flatten()
+        current = self.episode_outputs(learner.q_eval)[torch.arange(6), actions]
+        self.check_update(learner, torch.nn.functional.smooth_l1_loss(current, targets))
 
     def test_distributional_losses_match_episode_prefixes(self):
         from omnirl.algorithms.off_policy import c51_dqn, qr_dqn

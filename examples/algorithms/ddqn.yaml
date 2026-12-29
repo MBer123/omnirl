@@ -8,6 +8,7 @@ agent:
     max_grad_norm: 10
 
   memory:
+    n_step: 1
     batch_size: 64
     warmup_size: 1000
     max_size: 100000

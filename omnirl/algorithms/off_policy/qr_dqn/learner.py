@@ -93,14 +93,11 @@ class Learner(DQNLearner):
             # Compute target quantiles using the target network
             next_q_values = next_quantiles.mean(dim=-1)
             next_actions = next_q_values.argmax(dim=-1)
-            next_action_quantiles = next_quantiles[batch_indices, next_actions]
+            following = next_quantiles[batch_indices, next_actions]
 
             # Bellman target quantiles
             rewards = rewards.unsqueeze(1)
-            discount_mask = (~terminals).float().unsqueeze(1)
-
-            next_quantile_targets = self.gamma * discount_mask * next_action_quantiles
-            target_quantiles = rewards + next_quantile_targets
+            target_quantiles = self._td_target(batch, rewards, terminals, following)
 
         # Quantiles predicted by online network
         quantiles = quantiles[batch_indices, actions]

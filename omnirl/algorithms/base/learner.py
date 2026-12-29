@@ -121,6 +121,29 @@ class BaseLearner(ABC):
             states[name] = torch.as_tensor(values, device=self.device).float()
         return states
 
+    def _n_step(self, batch, rewards, next_values):
+        """Discount replay rewards and align each bootstrap value with its endpoint."""
+        if "n_steps" not in batch:
+            return rewards, self.gamma, next_values
+
+        steps = torch.as_tensor(batch["n_steps"], device=self.device)
+        future = torch.as_tensor(batch["future_rewards"], device=self.device)
+        powers = torch.arange(1, future.size(-1) + 1, device=self.device)
+        extra = (future * self.gamma**powers).sum(dim=-1)
+        rewards = rewards + extra.reshape_as(rewards)
+        discounts = self.gamma ** steps.reshape_as(rewards)
+
+        if batch.get("initial_hidden_states") is not None:
+            rows = torch.arange(steps.numel(), device=self.device)
+            next_values = next_values[rows + steps.flatten() - 1]
+        return rewards, discounts, next_values
+
+    def _td_target(self, batch, rewards, terminals, next_values):
+        """Compute one-step or multi-step TD targets for replay samples."""
+        rewards, discounts, next_values = self._n_step(batch, rewards, next_values)
+        next_values[terminals] = 0.0
+        return rewards + discounts * next_values
+
     def _loss_scales(self, batch_size, num_minibatches=1):
         """Weight each local mean by world_size * local_count / global_count."""
         if not self.is_distributed:

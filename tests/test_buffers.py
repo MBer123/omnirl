@@ -505,6 +505,8 @@ class ReplayBufferTest(unittest.TestCase):
                 memory.add(rollout)
                 for rank, size in enumerate((2, 3)):
                     batch = memory.get_batch(rank, 2)
+                    self.assertNotIn("n_steps", batch)
+                    self.assertNotIn("future_rewards", batch)
                     states = batch["states"]["state"]
                     self.assertEqual(states.shape, (size, 1))
                     rewards = batch["rewards"]
@@ -533,6 +535,56 @@ class ReplayBufferTest(unittest.TestCase):
                         self.assertNotIn("weights", batch)
                         self.assertNotIn("indices", batch)
                         self.assertNotIn("generations", batch)
+
+    def test_n_step_replay_stops_at_episode_and_fragment_boundaries(self):
+        rewards = np.arange(1, 11, dtype=np.float64).reshape(2, 5)
+        rollout = {
+            "states": {"state": rewards[..., None]},
+            "next_states": {"state": rewards[..., None] + 10},
+            "action": {"action": (rewards % 2).astype(np.int64)},
+            "rewards": rewards,
+            "terminals": rewards == 2,
+            "dones": (rewards == 2) | (rewards == 9),
+            "extra_data": {"scores": -rewards},
+        }
+        options = dict(n_step=3, batch_size=10, max_size=10)
+        memory = ReplayBuffer(OBS_SPEC, DISCRETE_SPEC, **options)
+        memory.add(rollout)
+        batch = memory.get_batch(0, 1)
+
+        order = np.argsort(batch["states"]["state"][:, 0])
+        future = [
+            [2, 0], [0, 0], [4, 5], [5, 0], [0, 0],
+            [7, 8], [8, 9], [9, 0], [0, 0], [0, 0],
+        ]
+        steps = [2, 1, 3, 2, 1, 3, 3, 2, 1, 1]
+        endpoints = np.array([2, 2, 5, 5, 5, 8, 9, 9, 9, 10])
+        self.assertEqual(batch["future_rewards"].dtype, np.float32)
+        self.assertEqual(batch["n_steps"].dtype, np.int32)
+        np.testing.assert_array_equal(batch["rewards"][order], rewards.flatten())
+        np.testing.assert_array_equal(batch["scores"][order], -rewards.flatten())
+        np.testing.assert_array_equal(batch["future_rewards"][order], future)
+        np.testing.assert_array_equal(batch["n_steps"][order], steps)
+        np.testing.assert_array_equal(batch["terminals"][order], endpoints == 2)
+        next_states = batch["next_states"]["state"][order, 0]
+        np.testing.assert_array_equal(next_states, endpoints + 10)
+
+    def test_n_step_recurrent_replay_keeps_one_step_successors(self):
+        rollout = make_rollout(1, 5)
+        dones = rollout["rewards"] == 3
+        rollout.update(dones=dones, terminals=dones)
+        rollout["initial_hidden_states"] = np.zeros((1, 1, 2), dtype=np.float32)
+        options = dict(n_step=3, batch_size=5, max_size=5, collection_fragment_length=5)
+        memory = PrioritizedReplayBuffer(OBS_SPEC, CONTINUOUS_SPEC, **options)
+        memory.add(rollout)
+        batch = memory.get_batch(0, 1)
+
+        next_states = batch["next_states"]["state"][..., 0]
+        np.testing.assert_array_equal(next_states, [[2, 3, 4, 5, 6]])
+        np.testing.assert_array_equal(batch["dones"], dones)
+        np.testing.assert_array_equal(batch["terminals"], rollout["rewards"] <= 3)
+        np.testing.assert_array_equal(batch["n_steps"], [[3, 2, 1, 2, 1]])
+        np.testing.assert_array_equal(batch["indices"], [0])
 
     def test_prioritized_updates_rebuild_deep_ancestor_paths(self):
         memory = PrioritizedReplayBuffer(
