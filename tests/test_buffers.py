@@ -365,7 +365,7 @@ class ReplayBufferTest(unittest.TestCase):
                             train_info = {
                                 "indices": batch.get("indices", []),
                                 "generations": batch.get("generations", []),
-                                "td_errors": np.ones(len(batch["rewards"])),
+                                "priorities": np.ones(len(batch["rewards"])),
                             }
                             train_infos.append(train_info)
                         memory.on_learn(train_infos)
@@ -414,11 +414,11 @@ class ReplayBufferTest(unittest.TestCase):
                                     for batch in batches:
                                         empty_indices = np.array([], dtype=int)
                                         indices = batch.get("indices", empty_indices)
-                                        td_errors = np.ones(len(batch["rewards"]))
+                                        priorities = np.ones(len(batch["rewards"]))
                                         learn_info = {
                                             "indices": indices,
                                             "generations": batch.get("generations"),
-                                            "td_errors": td_errors,
+                                            "priorities": priorities,
                                         }
                                         learn_infos.append(learn_info)
                                     memory.on_learn(learn_infos)
@@ -449,7 +449,7 @@ class ReplayBufferTest(unittest.TestCase):
                 learn_info = {
                     "indices": np.arange(5),
                     "generations": np.ones(5, dtype=np.int64),
-                    "td_errors": np.arange(1, 6),
+                    "priorities": np.arange(1, 6),
                 }
                 memory.on_learn([learn_info])
                 self.assertEqual(memory.replayed_size, 5)
@@ -546,14 +546,14 @@ class ReplayBufferTest(unittest.TestCase):
         priorities = np.ones(257, dtype=np.float64)
         for slots in updated_slots:
             indices = np.array(slots)
-            errors = 1.0 / (indices + 2).astype(np.float32)
+            updates = 1.0 / (indices + 2).astype(np.float32)
             learn_info = {
                 "indices": indices,
                 "generations": np.ones(len(slots), dtype=np.int64),
-                "td_errors": errors,
+                "priorities": updates,
             }
             memory.on_learn([learn_info])
-            priorities[indices] = errors + 1e-6
+            priorities[indices] = updates + 1e-6
 
             width = memory.tree_capacity
             sums = np.zeros(width)
@@ -582,17 +582,17 @@ class ReplayBufferTest(unittest.TestCase):
                     memory = PrioritizedReplayBuffer(**memory_kwargs)
                     memory.rng = np.random.default_rng(7)
                     memory.add(make_rollout(0, count))
-                    errors = np.arange(1, count + 1, dtype=np.float32)
+                    priorities = np.arange(1, count + 1, dtype=np.float32)
                     learn_info = {
                         "indices": np.arange(count),
                         "generations": np.ones(count, dtype=np.int64),
-                        "td_errors": errors,
+                        "priorities": priorities,
                     }
                     memory.on_learn([learn_info])
 
                     indices, sample_info = memory._sample(30000)
                     self.assertTrue(np.all(indices < count))
-                    scaled_priorities = (errors + 1e-6).astype(np.float64) ** alpha
+                    scaled_priorities = (priorities + 1e-6).astype(np.float64) ** alpha
                     probabilities = scaled_priorities / scaled_priorities.sum()
                     frequencies = np.bincount(indices, minlength=count) / indices.size
                     np.testing.assert_allclose(frequencies, probabilities, atol=0.01)
@@ -617,11 +617,11 @@ class ReplayBufferTest(unittest.TestCase):
         }
         memory = PrioritizedReplayBuffer(**memory_kwargs)
         memory.add(make_rollout(0, 3))
-        errors = np.array([2**34, 1 + 3 * 2**-17, 5 * 2**34], dtype=np.float32)
+        priorities = np.array([2**34, 1 + 3 * 2**-17, 5 * 2**34], dtype=np.float32)
         learn_info = {
             "indices": np.arange(3),
             "generations": np.ones(3, dtype=np.int64),
-            "td_errors": errors,
+            "priorities": priorities,
         }
         memory.on_learn([learn_info])
         memory.rng = Mock()
@@ -646,13 +646,13 @@ class ReplayBufferTest(unittest.TestCase):
         old_info = {
             "indices": np.array([0, 1, 3]),
             "generations": np.ones(3, dtype=np.int64),
-            "td_errors": np.array([99, 98, 4], dtype=np.float32),
+            "priorities": np.array([99, 98, 4], dtype=np.float32),
         }
         memory.add(make_rollout(5, 2))
         new_info = {
             "indices": np.array([0, 0, 1, 3]),
             "generations": np.array([2, 2, 2, 1], dtype=np.int64),
-            "td_errors": np.array([2, 3, -5, 2], dtype=np.float32),
+            "priorities": np.array([2, 3, 5, 2], dtype=np.float32),
         }
         memory.on_learn([old_info, new_info])
 
@@ -683,7 +683,7 @@ class ReplayBufferTest(unittest.TestCase):
         learn_info = {
             "indices": batch["indices"],
             "generations": batch["generations"],
-            "td_errors": np.full(5, 1000, dtype=np.float32),
+            "priorities": np.full(5, 1000, dtype=np.float32),
         }
         memory.on_learn([learn_info])
 

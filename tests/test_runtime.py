@@ -216,7 +216,7 @@ class BufferRoutingTest(unittest.TestCase):
     def test_merged_rows_and_feedback_with_overlapping_indices(self):
         first = {"rewards": np.array([11, 12]), "indices": np.array([0, 1])}
         second = {"rewards": np.array([21]), "indices": np.array([0])}
-        feedback = {"td_errors": np.array([1.5, 2.5, 3.5]), "version": 7}
+        feedback = {"priorities": np.array([1.5, 2.5, 3.5]), "version": 7}
         learner = Mock()
         learner.learn.return_value = {"memory": feedback}
 
@@ -227,8 +227,8 @@ class BufferRoutingTest(unittest.TestCase):
         np.testing.assert_array_equal(batch["rewards"], [11, 12, 21])
         np.testing.assert_array_equal(batch["indices"], [0, 1, 0])
         first_info, second_info = result["memory"]
-        np.testing.assert_array_equal(first_info["td_errors"], [1.5, 2.5])
-        np.testing.assert_array_equal(second_info["td_errors"], [3.5])
+        np.testing.assert_array_equal(first_info["priorities"], [1.5, 2.5])
+        np.testing.assert_array_equal(second_info["priorities"], [3.5])
         self.assertEqual((first_info["version"], second_info["version"]), (7, 7))
 
 
@@ -341,15 +341,17 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                 feedback = self.check_update(learner, losses.mean())
                 if agent is per_dqn:
                     errors = (targets - predictions).detach().numpy().reshape(2, 3)
-                    np.testing.assert_allclose(feedback["td_errors"], errors, atol=1e-6)
+                    priorities = np.abs(errors)
+                    actual = feedback["priorities"]
+                    np.testing.assert_allclose(actual, priorities, atol=1e-6)
                     memory_class = agent.Memory.__ray_metadata__.modified_class
                     memory = memory_class(
                         SCALAR_OBS, DISCRETE, max_size=6, collection_fragment_length=3
                     )
                     memory.add({**batch, "action": batch["actions"], "extra_data": {}})
                     memory.on_learn([feedback])
-                    priorities = np.abs(errors).max(axis=1) + 1e-6
-                    np.testing.assert_allclose(memory.priority_memory, priorities)
+                    expected = priorities.max(axis=1) + 1e-6
+                    np.testing.assert_allclose(memory.priority_memory, expected)
 
     def test_distributional_losses_match_episode_prefixes(self):
         from omnirl.algorithms.off_policy import c51_dqn, qr_dqn
@@ -1298,7 +1300,7 @@ class RuntimeTest(unittest.TestCase):
         learn_info = {
             "indices": batch["indices"],
             "generations": batch["generations"],
-            "td_errors": np.ones(2, dtype=np.float32),
+            "priorities": np.ones(2, dtype=np.float32),
         }
         ray.get(memory.on_learn.remote([learn_info]))
         self.assertTrue(ray.get(memory.ready.remote()))
@@ -1328,7 +1330,7 @@ class RuntimeTest(unittest.TestCase):
         learn_info = {
             "indices": np.arange(4),
             "generations": np.ones(4, dtype=np.int64),
-            "td_errors": priorities - 1e-6,
+            "priorities": priorities - 1e-6,
         }
         ray.get(weighted_memory.on_learn.remote([learn_info]))
         weighted_batch = ray.get(weighted_memory.get_batch.remote(0, 1))
@@ -1361,7 +1363,7 @@ class RuntimeTest(unittest.TestCase):
         learn_info = {
             "indices": np.asarray([1, 1]),
             "generations": np.ones(2, dtype=np.int64),
-            "td_errors": np.asarray([3.0, 1.0], dtype=np.float32),
+            "priorities": np.asarray([3.0, 1.0], dtype=np.float32),
         }
         memory.on_learn([learn_info])
 

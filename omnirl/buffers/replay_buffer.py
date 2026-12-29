@@ -280,7 +280,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         }
 
     def on_learn(self, train_infos):
-        """Update internal state after the learner finishes one training step."""
+        """Update replay slots with nonnegative priorities from the learners."""
         super().on_learn(train_infos)
 
         anneal = self.replayed_size / (self.batch_size * self.beta_anneal_steps)
@@ -290,12 +290,11 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
         indices = np.concatenate([info["indices"] for info in train_infos], axis=0)
         generations = np.concatenate([info["generations"] for info in train_infos])
-        td_errors = np.concatenate([info["td_errors"] for info in train_infos], axis=0)
+        priorities = np.concatenate([info["priorities"] for info in train_infos])
 
         indices = indices.reshape(-1)
         current = generations.reshape(-1) == self.generation_memory[indices]
         indices = indices[current]
-        priorities = np.abs(td_errors)
         if self.fragment_memory and priorities.ndim == 2:
             priorities = priorities.max(axis=1)
         priorities = priorities.reshape(-1)[current] + 1e-6

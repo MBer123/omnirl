@@ -56,7 +56,7 @@ class Learner(DQNLearner):
         self._soft_update(self.q_eval, self.q_target)
 
         feedback = {
-            "td_errors": errors.cpu().numpy(),
+            "priorities": errors.abs().cpu().numpy(),
             "indices": batch["indices"],
             "generations": batch["generations"],
         }
