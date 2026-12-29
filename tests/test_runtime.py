@@ -391,7 +391,8 @@ class RecurrentDQNTest(RecurrentReplayTestCase):
                     priorities = np.abs(errors)
                     actual = feedback["priorities"]
                     np.testing.assert_allclose(actual, priorities, atol=1e-6)
-                    memory_class = agent.Memory.__ray_metadata__.modified_class
+                    memory_actor = agent.Memory["prioritized"]
+                    memory_class = memory_actor.__ray_metadata__.modified_class
                     memory = memory_class(
                         SCALAR_OBS, DISCRETE, max_size=6, collection_fragment_length=3
                     )
@@ -597,7 +598,7 @@ class RecurrentDDPGTest(RecurrentActorCriticTestCase):
         batch = self.batch
         actions = batch["states"]["state"] / 5
         replay_options = dict(batch_size=6, max_size=6, collection_fragment_length=3)
-        memory_class = ddpg.Memory.__ray_metadata__.modified_class
+        memory_class = ddpg.Memory["uniform"].__ray_metadata__.modified_class
         memory = memory_class(SCALAR_OBS, CONTINUOUS, **replay_options)
         memory.add({**batch, "action": {"action": actions}, "extra_data": {}})
         states = self.states

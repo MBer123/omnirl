@@ -122,12 +122,16 @@ class Runner:
 
         # Load agent module arguments from config
         learner_kwargs = agent_config.get("learner", {})
-        memory_kwargs = agent_config.get("memory", {})
+        memory_kwargs = agent_config["memory"].copy()
         policy_kwargs = agent_config.get("policy", {})
         network_kwargs = agent_config["network"]
 
         # Initialize memory
-        memory_kwargs = memory_kwargs.copy()
+        buffer_type = memory_kwargs.pop("buffer_type")
+        buffer_cls = agent.Memory[buffer_type]
+        memory_options = memory_kwargs.pop("options", {})
+        memory_kwargs.update(memory_options.get(buffer_type, {}))
+
         for name in ("batch_size", "max_size", "warmup_size"):
             if name in memory_kwargs:
                 memory_kwargs[name] //= num_buffers
@@ -136,7 +140,7 @@ class Runner:
         self.memories = []
         for i in range(num_buffers):
             _, options = self.resources.get_allocation("memory", i)
-            memory = agent.Memory.options(**options)
+            memory = buffer_cls.options(**options)
             self.memories.append(memory.remote(**env_spec, **memory_kwargs))
         memory = self.memories[0]
         prefetch_ref = memory.supports_prefetch.remote()

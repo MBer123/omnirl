@@ -15,6 +15,7 @@ agent:
     target_kl: 0.02
 
   memory:
+    buffer_type: rollout
     batch_size: 4096
     track_version: true
 

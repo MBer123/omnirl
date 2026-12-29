@@ -59,7 +59,12 @@ class IntegrationTest(unittest.TestCase):
 
     def test_train_without_evaluators(self):
         agent_config = {
-            "memory": {"batch_size": 4, "warmup_size": 4, "max_size": 32},
+            "memory": {
+                "buffer_type": "uniform",
+                "batch_size": 4,
+                "warmup_size": 4,
+                "max_size": 32,
+            },
             "network": {"layer_type": "MLP", "mlp_hidden_dims": [16, 16]},
         }
         with tempfile.TemporaryDirectory() as ckpt_dir:
@@ -90,6 +95,7 @@ class IntegrationTest(unittest.TestCase):
         agent_config = {
             "learner": {"gamma": 0.99, "tau": 0.005, "lr": 0.0003},
             "memory": {
+                "buffer_type": "uniform",
                 "batch_size": 4,
                 "warmup_size": 4,
                 "max_size": 32,
@@ -112,17 +118,16 @@ class IntegrationTest(unittest.TestCase):
 
         agent_config["memory"].update(replay_ratio=2, n_step=3)
         train_kwargs = dict(num_envs=2, fragment_length=3, num_buffers=2, max_updates=2)
-        for agent in (dqn, per_dqn):
+        for agent, buffer_type in ((dqn, "uniform"), (per_dqn, "prioritized")):
             with self.subTest(agent=agent.__name__, num_buffers=2):
+                agent_config["memory"]["buffer_type"] = buffer_type
                 trained_samples = self.run_updates(agent, agent_config, **train_kwargs)
                 self.assertEqual(trained_samples, 8)
 
     def test_ppo_runner_updates(self):
         agent_config = {
             "learner": {"k_epochs": 1, "num_minibatches": 1},
-            "memory": {
-                "batch_size": 6,
-            },
+            "memory": {"buffer_type": "rollout", "batch_size": 6},
             "network": {
                 "actor": {"layer_type": "MLP", "mlp_hidden_dims": [8, 8]},
                 "critic": {"layer_type": "MLP", "mlp_hidden_dims": [8, 8]},

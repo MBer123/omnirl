@@ -11,6 +11,7 @@ agent:
     critic_lr: 0.0003
 
   memory:
+    buffer_type: uniform
     n_step: 1
     batch_size: 64
     warmup_size: 1000

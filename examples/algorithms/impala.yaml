@@ -12,6 +12,7 @@ agent:
     max_grad_norm: 0.5
 
   memory:
+    buffer_type: rollout
     batch_size: 512
     track_version: false
 

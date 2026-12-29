@@ -39,6 +39,7 @@ class StructureTest(unittest.TestCase):
                 module = importlib.import_module(ALGORITHMS[name])
                 for component in ["Learner", "Memory", "Policy"]:
                     self.assertTrue(hasattr(module, component))
+                self.assertIsInstance(module.Memory, dict)
                 learner = module.Learner.__ray_metadata__.modified_class
                 expected_module = f"{ALGORITHMS[name]}.learner"
                 self.assertEqual(learner.learn.__module__, expected_module)
@@ -178,9 +179,14 @@ class StructureTest(unittest.TestCase):
                             self.assertIn(layer_type, valid_types)
 
                     module = importlib.import_module(config["agent"]["module"])
+                    memory = agent["memory"]
+                    buffer_type = memory.pop("buffer_type")
+                    buffer_cls = module.Memory[buffer_type]
+                    options = memory.pop("options", {})
+                    memory.update(options.get(buffer_type, {}))
                     components = {
                         "learner": module.Learner.__ray_metadata__.modified_class,
-                        "memory": module.Memory.__ray_metadata__.modified_class,
+                        "memory": buffer_cls.__ray_metadata__.modified_class,
                         "policy": module.Policy,
                     }
                     for name, component in components.items():
@@ -354,6 +360,10 @@ class StructureTest(unittest.TestCase):
             "setup_logger": DEFAULT,
         }
         resource_patches = {"ray": DEFAULT, "placement_group": DEFAULT}
+        memory_config = {
+            "buffer_type": "prioritized",
+            "options": {"uniform": {"max_size": 32}, "prioritized": {"alpha": 0.7}},
+        }
         for available_gpus, device, sampler, evaluator, expected in cases:
             with self.subTest(available_gpus=available_gpus, device=device):
                 runner_patch = patch.multiple("omnirl.runtime.runner", **runner_patches)
@@ -366,7 +376,8 @@ class StructureTest(unittest.TestCase):
                     group = resource_mocks["placement_group"].return_value
                     group.wait.return_value = True
                     mocks["ray"].get.return_value = 0
-                    agent = Mock()
+                    memory = Mock()
+                    agent = Mock(Memory={"uniform": Mock(), "prioritized": memory})
                     environment = Mock()
                     env_adapter = environment.EnvAdapter
                     env_adapter.get_spec.return_value = {
@@ -377,7 +388,10 @@ class StructureTest(unittest.TestCase):
                     runner_kwargs = {
                         "agent": agent,
                         "environment": environment,
-                        "agent_config": {"network": {"layer_type": "MLP"}},
+                        "agent_config": {
+                            "memory": memory_config,
+                            "network": {"layer_type": "MLP"},
+                        },
                         "env_config": {
                             "backend": {"game": "example"},
                             "collection": {"random_start": True},
@@ -397,6 +411,14 @@ class StructureTest(unittest.TestCase):
                     if device is None:
                         runner_kwargs.pop("learner_device")
                     runner = Runner(**runner_kwargs)
+                    agent.Memory["uniform"].options.assert_not_called()
+                    create_memory = memory.options.return_value.remote
+                    create_memory.assert_called_once_with(
+                        obs_spec={},
+                        action_spec={},
+                        collection_fragment_length=1,
+                        alpha=0.7,
+                    )
                     env_adapter.get_spec.assert_called_once()
                     env_builder = env_adapter.get_spec.call_args.args[0]
                     backend = runner_kwargs["env_config"]["backend"]
@@ -444,7 +466,7 @@ class StructureTest(unittest.TestCase):
                         agent.Learner,
                         mocks["Sampler"],
                         mocks["Evaluator"],
-                        agent.Memory,
+                        memory,
                         mocks["WeightStore"],
                     )
                     fractions = {0: 0, 1: 1, 2: 0.5, 3: 1 / 3, 4: 0.25}
@@ -506,7 +528,8 @@ class StructureTest(unittest.TestCase):
                     resource_mocks["ray"].available_resources.return_value = resources
                     group = resource_mocks["placement_group"].return_value
                     group.wait.return_value = False
-                    agent = Mock()
+                    memory = Mock()
+                    agent = Mock(Memory={"uniform": memory})
                     runner_kwargs = {
                         "learner_device": "cpu",
                         "num_learners": 2,
@@ -524,8 +547,8 @@ class StructureTest(unittest.TestCase):
                     error_type = RuntimeError if timeout else ValueError
                     with self.assertRaisesRegex(error_type, message):
                         runner.__init__(agent, Mock(), {}, {}, **runner_kwargs)
-                    agent.Memory.options.assert_not_called()
-                    agent.Memory.remote.assert_not_called()
+                    memory.options.assert_not_called()
+                    memory.remote.assert_not_called()
                     agent.Learner.options.assert_not_called()
                     mocks["Sampler"].options.assert_not_called()
                     mocks["Evaluator"].options.assert_not_called()

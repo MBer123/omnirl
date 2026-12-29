@@ -161,9 +161,12 @@ When a backend supports interactive rendering, set `env.backend.render_mode` to 
 Create a package under `omnirl/algorithms/on_policy/<name>/` or `omnirl/algorithms/off_policy/<name>/` that exports the shared runtime interface:
 
 ```python
+from omnirl.buffers import ReplayBuffer
+
 from .learner import Learner
 from .policy import Policy
-from omnirl.buffers import ReplayBuffer as Memory
+
+Memory = {"uniform": ReplayBuffer}
 
 __all__ = ["Learner", "Memory", "Policy"]
 ```
@@ -172,7 +175,7 @@ The implementation should provide:
 
 - `Learner`: a class inheriting `BaseLearner` from `omnirl.algorithms.base`, wrapped as a Ray actor, that implements learning, checkpointing, and versioned weight access. Existing learners can be used as interface examples.
 - `Policy`: a class inheriting `BasePolicy` from `omnirl.algorithms.base`, with deterministic `choose_action(observations)` and exploratory `sample_action(observations)`. Both methods accept a dictionary of batched observations keyed by field name. Each observation and action field must retain the leading batch dimension, even when the batch size is 1.
-- `Memory`: one of the buffers in `omnirl.buffers`, or a compatible new Ray actor.
+- `Memory` maps the supported buffer types to Ray actors from `omnirl.buffers` or compatible custom actors. Set `agent.memory.buffer_type` to a key in this dictionary. Parameters in `agent.memory.options.<buffer_type>` override shared buffer parameters for the selected type.
 - Network definitions under `omnirl.networks` when the algorithm needs a new architecture.
 - An agent YAML whose `agent.module` points to `omnirl.algorithms.on_policy.<name>` or `omnirl.algorithms.off_policy.<name>` and whose `agent.learner`, `agent.memory`, `agent.policy`, and `agent.network` sections supply the constructor parameters.
 

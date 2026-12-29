@@ -161,9 +161,12 @@ omnirl --mode test --runner-config examples/gymnasium/classic_control/cartpole/t
 在 `omnirl/algorithms/on_policy/<name>/` 或 `omnirl/algorithms/off_policy/<name>/` 下创建算法包，并导出统一的运行时接口：
 
 ```python
+from omnirl.buffers import ReplayBuffer
+
 from .learner import Learner
 from .policy import Policy
-from omnirl.buffers import ReplayBuffer as Memory
+
+Memory = {"uniform": ReplayBuffer}
 
 __all__ = ["Learner", "Memory", "Policy"]
 ```
@@ -172,7 +175,7 @@ __all__ = ["Learner", "Memory", "Policy"]
 
 - `Learner`：继承 `omnirl.algorithms.base` 中的 `BaseLearner`，并包装为 Ray Actor，负责参数更新、检查点保存和带版本权重访问，可参考现有实现的接口。
 - `Policy`：继承 `omnirl.algorithms.base` 中的 `BasePolicy`，提供确定性 `choose_action(observations)` 和探索性 `sample_action(observations)` 方法。两者均接收按字段组织的批量观测字典，各观测和动作字段必须保留首维 batch 维度，即使 batch 大小为 1。
-- `Memory`：`omnirl.buffers` 中的一种 Buffer，或符合相同接口的新 Ray Actor。
+- `Memory` 是一个字典，将算法支持的经验池类型映射到 `omnirl.buffers` 中的 Ray Actor 或接口兼容的自定义 Actor。配置中必须将 `agent.memory.buffer_type` 设为字典中的一个键。所选类型的 `agent.memory.options.<buffer_type>` 参数会覆盖同名的公共参数。
 - 如果算法需要新的网络架构，请在 `omnirl.networks` 下定义网络。
 - 一份 Agent YAML 配置，其中 `agent.module` 指向 `omnirl.algorithms.on_policy.<name>` 或 `omnirl.algorithms.off_policy.<name>`，`agent.learner`、`agent.memory`、`agent.policy` 和 `agent.network` 提供各组件的构造参数。
 
