@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import gymnasium as gym
 import numpy as np
 
-from omnirl.algorithms.off_policy import c51_dqn, dqn, dueling_dqn, qr_dqn
+from omnirl.algorithms.off_policy import qr_dqn, rainbow
 from omnirl.envs.base.core.vector import SyncVectorEnv
 from omnirl.envs.gymnasium import CollectionLoop, EnvAdapter, EvaluationLoop
 
@@ -132,10 +132,16 @@ class GymnasiumEnvironmentTest(unittest.TestCase):
         for env in envs:
             self.addCleanup(env.close)
         network = {"layer_type": "LSTM", "lstm_hidden_dim": 3}
-        for agent in (dqn, dueling_dqn, c51_dqn, qr_dqn):
-            with self.subTest(agent=agent.__name__):
+        cases = (
+            (rainbow, {}),
+            (rainbow, {"dueling": True}),
+            (rainbow, {"num_atoms": 51}),
+            (qr_dqn, {}),
+        )
+        for agent, options in cases:
+            with self.subTest(agent=agent.__name__, options=options):
                 collection = CollectionLoop(Mock(side_effect=envs), seed=10, num_envs=2)
-                policy = agent.Policy(**spec, network_kwargs=network)
+                policy = agent.Policy(**spec, network_kwargs={**network, **options})
 
                 first = collection.run(policy, num_steps=1)
                 second = collection.run(policy, num_steps=1)

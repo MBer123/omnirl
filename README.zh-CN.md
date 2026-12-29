@@ -2,7 +2,7 @@
 
 [English](https://github.com/MBer123/omnirl/blob/main/README.md) | 简体中文
 
-OmniRL 是一个基于 Python、Ray 和 PyTorch 的分布式强化学习框架。框架支持异步采样、经验存储与回放、分布式学习、权重同步、评估、日志记录和检查点恢复，内置 13 种 Value-based 和 Actor-Critic 算法，覆盖离散与连续控制任务。
+OmniRL 是一个基于 Python、Ray 和 PyTorch 的分布式强化学习框架。框架支持异步采样、经验存储与回放、分布式学习、权重同步、评估、日志记录和检查点恢复，内置 9 个 Value-based 和 Actor-Critic 算法模块，覆盖离散与连续控制任务。
 
 ## 架构
 
@@ -26,11 +26,7 @@ Environment Evaluation ◄── Evaluators ◄── Algorithm Policy ◄──
 
 | 算法 | 类型 | 动作空间 |
 | --- | --- | --- |
-| ✅ [Deep Q-Network (DQN)](https://arxiv.org/abs/1312.5602) | Value-based，Off-policy | 离散 |
-| ✅ [Double Deep Q-Network (DDQN)](https://arxiv.org/abs/1509.06461) | Value-based，Off-policy | 离散 |
-| ✅ [Dueling Double Deep Q-Network (Dueling DQN)](https://arxiv.org/abs/1511.06581) | Value-based，Off-policy | 离散 |
-| ✅ [Prioritized Experience Replay Deep Q-Network (PER-DQN)](https://arxiv.org/abs/1511.05952) | Value-based，Off-policy | 离散 |
-| ✅ [Categorical 51-Atom Deep Q-Network (C51)](https://arxiv.org/abs/1707.06887) | Distributional Value-based，Off-policy | 离散 |
+| ✅ [Rainbow DQN](https://arxiv.org/abs/1710.02298)（Double DQN、Dueling、PER、n 步回报、C51、NoisyNet） | Value-based，Off-policy | 离散 |
 | ✅ [Quantile Regression Deep Q-Network (QR-DQN)](https://arxiv.org/abs/1710.10044) | Distributional Value-based，Off-policy | 离散 |
 | ✅ [Advantage Actor-Critic (A2C)](https://arxiv.org/abs/1602.01783) | Actor-Critic，On-policy | 离散 / 连续 |
 | ✅ [Proximal Policy Optimization (PPO)](https://arxiv.org/abs/1707.06347) | Actor-Critic，On-policy | 离散 / 连续 |
@@ -94,7 +90,7 @@ python -c "import torch; print(torch.cuda.is_available())"
 - Runner 配置用于定义环境、Ray Worker 数量、设备、随机种子、检查点和日志。
 - Agent 配置用于定义算法模块，以及 `Learner`、`Memory`、`Policy` 和网络参数。
 
-全部 13 种算法的参数模板见 [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms)。
+全部 9 种算法的参数模板见 [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms)。
 
 [Gymnasium 环境示例](examples/gymnasium) 都使用 PPO，每个目录包含 `ppo.yaml`、`train.yaml` 和 `test.yaml`。
 

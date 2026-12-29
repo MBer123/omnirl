@@ -5,19 +5,17 @@ from .actors import (
     StochasticActorNetwork,
 )
 from .critics import (
-    CategoricalQNetwork,
-    DuelingQNetwork,
     QCriticNetwork,
     QuantileCriticNetwork,
+    RainbowQNetwork,
     ValueCriticNetwork,
 )
 
 __all__ = [
-    "CategoricalQNetwork",
     "DeterministicActorNetwork",
-    "DuelingQNetwork",
     "QCriticNetwork",
     "QuantileCriticNetwork",
+    "RainbowQNetwork",
     "StochasticActorNetwork",
     "ValueCriticNetwork",
 ]

@@ -90,7 +90,9 @@ class BaseLearner(ABC):
     def _make_target(self, network):
         """Copy synchronized weights and restore the recurrent device layout."""
         target = copy.deepcopy(network)
-        return target.to(self.device).eval()
+        target.to(self.device)
+        target.eval()
+        return target
 
     @staticmethod
     def _make_optimizer(parameters, lr):
@@ -278,6 +280,7 @@ class DQNLearner(BaseLearner):
         action_spec: Specifications for discrete action fields.
         network_kwargs: Keyword arguments used to build the network.
         ckpt_dir: Directory path to save model checkpoints.
+        double_q: Select successor actions with the online Q-network.
         gamma: Discount factor.
         tau: Soft update coefficient for target networks.
         lr: Learning rate for the q net optimizer.
@@ -290,14 +293,13 @@ class DQNLearner(BaseLearner):
         master_port: Master port used to initialize distributed training.
     """
 
-    network_type = QCriticNetwork
-
     def __init__(
         self,
         obs_spec: dict,
         action_spec: dict,
         network_kwargs: dict,
         ckpt_dir: str = "checkpoints",
+        double_q: bool = False,
         gamma: float = 0.99,
         tau: float = 0.005,
         lr: float = 0.0003,
@@ -321,6 +323,7 @@ class DQNLearner(BaseLearner):
 
         # Initialize parameters
         self.action_spec = action_spec
+        self.double_q = double_q
         self.gamma = gamma
         self.tau = tau
         self.max_grad_norm = max_grad_norm
@@ -329,6 +332,11 @@ class DQNLearner(BaseLearner):
         q_net = self.network_type(obs_spec, action_spec, network_kwargs)
         self.q_eval = q_net.to(self.device)
         self.train_q_eval = self._wrap_ddp(self.q_eval)
+
+        # Preserve per-rank noise.
+        if self.is_distributed and network_kwargs.get("noisy_net", False):
+            self.train_q_eval.broadcast_buffers = False
+
         self.q_target = self._make_target(self.q_eval)
 
         # Initialize optimizer
@@ -348,21 +356,18 @@ class DQNLearner(BaseLearner):
             else:
                 actions = actions * spec["n"] + action
 
-        rewards = torch.as_tensor(batch["rewards"], device=self.device)
-        terminals = torch.as_tensor(batch["terminals"], device=self.device)
-        if self.q_eval.recurrent:
-            actions = actions.flatten()
-            rewards = rewards.flatten()
-            terminals = terminals.flatten()
+        actions = actions.flatten()
+        rewards = torch.as_tensor(batch["rewards"], device=self.device).flatten()
+        terminals = torch.as_tensor(batch["terminals"], device=self.device).flatten()
         return states, actions, rewards, next_states, terminals
 
-    def _q_values(self, states, next_states, batch, online_next=False):
-        """Predict current Q-values and successor values for the requested networks."""
+    def _q_values(self, states, next_states, batch):
+        """Return current predictions and successor outputs for targets and actions."""
         if not self.q_eval.recurrent:
             with torch.no_grad():
                 target = self.q_target(next_states)
-                online = self.q_eval(next_states) if online_next else None
-            return self.train_q_eval(states), target, online
+                selector = self.q_eval(next_states) if self.double_q else target
+            return self.train_q_eval(states), target, selector
 
         initial = batch["initial_hidden_states"]
         dones = torch.as_tensor(batch["dones"], device=self.device)
@@ -370,10 +375,10 @@ class DQNLearner(BaseLearner):
         values, history = sequence.unroll(self.train_q_eval, states)
         flat_next = {name: obs.flatten(0, 1) for name, obs in next_states.items()}
         target = sequence.bootstrap(self.q_target, states, flat_next)
-        online = None
-        if online_next:
-            online = sequence.successors(self.q_eval, flat_next, history)
-        return values, target, online
+        selector = target
+        if self.double_q:
+            selector = sequence.successors(self.q_eval, flat_next, history)
+        return values, target, selector
 
     def _optimize_q(self, loss, batch_size):
         """Apply the distributed loss scale and clip gradients before stepping."""

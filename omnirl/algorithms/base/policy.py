@@ -7,7 +7,7 @@ import torch
 
 from omnirl.networks import (
     DeterministicActorNetwork,
-    QCriticNetwork,
+    RainbowQNetwork,
     StochasticActorNetwork,
 )
 from omnirl.networks.base import CUDAGraphInference
@@ -74,81 +74,15 @@ class BasePolicy(ABC):
         raise NotImplementedError
 
 
-class EpsilonGreedyPolicy(BasePolicy):
+class DQNPolicy(BasePolicy):
     """
-    Shared exploration rule for discrete Q-learning policies.
-
-    Args:
-        action_spec: Specifications for discrete action fields.
-        epsilon_start: Initial epsilon for epsilon-greedy exploration.
-        epsilon_end: Final epsilon after decay.
-        decay_steps: Number of learner updates over which epsilon decays.
-        random_warmup: Whether fresh training uses random warm-up actions.
-    """
-
-    def __init__(
-        self,
-        action_spec: dict,
-        epsilon_start: float,
-        epsilon_end: float,
-        decay_steps: int,
-        random_warmup: bool,
-    ):
-        # Initialize parameters
-        self.action_sizes = tuple(spec["n"] for spec in action_spec.values())
-        self.epsilon = epsilon_start
-        self.epsilon_start = epsilon_start
-        self.epsilon_end = epsilon_end
-        ratio = epsilon_end / epsilon_start if epsilon_start else 0.0
-        self.epsilon_decay = ratio ** (1 / decay_steps)
-        self.random_warmup = random_warmup
-        self.version = -1
-
-    def _greedy_action(self, q_values):
-        """Decode joint indices only when the action has multiple fields."""
-        indices = torch.argmax(q_values, dim=-1).cpu().numpy()
-        if len(self.action_sizes) == 1:
-            (name,) = self.action_spec
-            return {name: indices}
-
-        values = np.unravel_index(indices, self.action_sizes)
-        return dict(zip(self.action_spec, values))
-
-    def sample_action(self, observations, hidden_states=None):
-        """Select epsilon-greedy actions for a batch of observations."""
-        batch_size = len(next(iter(observations.values())))
-        action = {}
-        for name, spec in self.action_spec.items():
-            action[name] = torch.randint(spec["n"], (batch_size,)).numpy()
-
-        if self.random_warmup and self.version == 0:
-            random_mask = np.ones(batch_size, dtype=bool)
-        else:
-            random_mask = np.random.random(batch_size) < self.epsilon
-
-        if self.recurrent or not random_mask.all():
-            decision = self.choose_action(observations, hidden_states)
-            hidden_states = decision["hidden_states"]
-            for name, values in action.items():
-                greedy = decision["env_action"][name]
-                action[name] = np.where(random_mask, values, greedy)
-
-        return {
-            "action": action,
-            "env_action": action,
-            "hidden_states": hidden_states,
-            "extra_data": {},
-        }
-
-
-class DQNPolicy(EpsilonGreedyPolicy):
-    """
-    Shared epsilon-greedy policy for DQN, DDQN, and PER-DQN.
+    DQN policy with epsilon-greedy or noisy exploration.
 
     Args:
         obs_spec: Shape and data type of each observation field.
         action_spec: Specifications for discrete action fields.
         network_kwargs: Keyword arguments used to build the network.
+        noise_reset_interval: Number of sampling steps sharing one noise draw.
         epsilon_start: Initial epsilon for epsilon-greedy exploration.
         epsilon_end: Final epsilon after decay.
         decay_steps: Number of learner updates over which epsilon decays.
@@ -157,13 +91,14 @@ class DQNPolicy(EpsilonGreedyPolicy):
         device: Torch device to run the networks on.
     """
 
-    network_type = QCriticNetwork
+    network_type = RainbowQNetwork
 
     def __init__(
         self,
         obs_spec: dict,
         action_spec: dict,
         network_kwargs: dict,
+        noise_reset_interval: int = 1,
         epsilon_start: float = 1.0,
         epsilon_end: float = 0.01,
         decay_steps: int = 100000,
@@ -176,17 +111,25 @@ class DQNPolicy(EpsilonGreedyPolicy):
 
         # Initialize online network
         q_net = self.network_type(obs_spec, action_spec, network_kwargs)
-        super().__init__(
-            action_spec=action_spec,
-            epsilon_start=epsilon_start,
-            epsilon_end=epsilon_end,
-            decay_steps=decay_steps,
-            random_warmup=random_warmup,
-        )
-
         self.q_eval = q_net.to(self.device)
         self.q_eval.eval()
         self._init_inference(self.q_eval, use_cuda_graph)
+
+        # Initialize exploration parameters
+        self.action_sizes = tuple(spec["n"] for spec in action_spec.values())
+        self.random_warmup = random_warmup
+        self.noisy_net = network_kwargs.get("noisy_net", False)
+        self.version = -1
+
+        if self.noisy_net:
+            self.noise_reset_interval = noise_reset_interval
+            self.noise_step = 0
+        else:
+            self.epsilon = epsilon_start
+            self.epsilon_start = epsilon_start
+            self.epsilon_end = epsilon_end
+            ratio = epsilon_end / epsilon_start if epsilon_start else 0.0
+            self.epsilon_decay = ratio ** (1 / decay_steps)
 
     def reset_hidden_states(self, states, rows=None):
         """Reset the Q-network's hidden states for all or selected batch entries."""
@@ -200,16 +143,62 @@ class DQNPolicy(EpsilonGreedyPolicy):
         self.q_eval.load_state_dict(weights)
         if version is not None:
             self.version = version
-            new_epsilon = self.epsilon_start * self.epsilon_decay**self.version
-            self.epsilon = max(self.epsilon_end, new_epsilon)
+            if not self.noisy_net:
+                new_epsilon = self.epsilon_start * self.epsilon_decay**version
+                self.epsilon = max(self.epsilon_end, new_epsilon)
+
+    def _greedy_action(self, q_values):
+        """Decode joint indices only when the action has multiple fields."""
+        indices = torch.argmax(q_values, dim=-1).cpu().numpy()
+        if len(self.action_sizes) == 1:
+            (name,) = self.action_spec
+            return {name: indices}
+
+        values = np.unravel_index(indices, self.action_sizes)
+        return dict(zip(self.action_spec, values))
 
     @policy_inference
     def choose_action(self, observations, hidden_states=None):
         """Select greedy actions for a batch of observations."""
-        q_values, hidden_states = self._forward(observations, hidden_states)
-
+        output, hidden_states = self._forward(observations, hidden_states)
+        q_values = self.q_eval.q_values(output)
         env_action = self._greedy_action(q_values)
         return {"env_action": env_action, "hidden_states": hidden_states}
+
+    def sample_action(self, observations, hidden_states=None):
+        """Sample actions using random warmup, NoisyNet or epsilon-greedy."""
+        batch_size = len(next(iter(observations.values())))
+
+        if self.random_warmup and self.version == 0:
+            random_mask = np.ones(batch_size, dtype=bool)
+        elif self.noisy_net:
+            if self.noise_step % self.noise_reset_interval == 0:
+                self.q_eval.reset_noise()
+            self.noise_step += 1
+
+            decision = self.choose_action(observations, hidden_states)
+            return {**decision, "action": decision["env_action"], "extra_data": {}}
+        else:
+            random_mask = np.random.random(batch_size) < self.epsilon
+
+        action = {}
+        for name, spec in self.action_spec.items():
+            action[name] = torch.randint(spec["n"], (batch_size,)).numpy()
+
+        if self.recurrent or not random_mask.all():
+            decision = self.choose_action(observations, hidden_states)
+            hidden_states = decision["hidden_states"]
+
+            for name, values in action.items():
+                greedy = decision["env_action"][name]
+                action[name] = np.where(random_mask, values, greedy)
+
+        return {
+            "action": action,
+            "env_action": action,
+            "hidden_states": hidden_states,
+            "extra_data": {},
+        }
 
 
 class ActorPolicy(BasePolicy):
@@ -221,7 +210,8 @@ class ActorPolicy(BasePolicy):
         if network_kwargs.get("encoders"):
             config = {**config, "encoders": network_kwargs["encoders"]}
         actor = self.actor_type(obs_spec, action_spec, config)
-        self.actor = actor.to(self.device).eval()
+        self.actor = actor.to(self.device)
+        self.actor.eval()
         self.version = -1
         self._init_inference(self.actor, use_cuda_graph)
 

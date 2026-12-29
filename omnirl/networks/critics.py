@@ -1,9 +1,11 @@
 import math
+from functools import partial
 
 import torch
 import torch.nn as nn
 
 from omnirl.networks.base import Network
+from omnirl.networks.base.core.mlp import NoisyLinear
 
 
 class ValueCriticNetwork(Network):
@@ -110,37 +112,14 @@ class QuantileCriticNetwork(QCriticNetwork):
         x = self.output(features)
         return x.unflatten(-1, (self.discrete_dim, self.num_quantiles))
 
+    def q_values(self, output):
+        """Return the mean of the quantiles for each joint action."""
+        return output.mean(dim=-1)
 
-class DuelingQNetwork(QCriticNetwork):
+
+class RainbowQNetwork(QCriticNetwork):
     """
-    A dueling Q-network.
-
-    Args:
-        input_spec: Observation specification or encoded feature dimension.
-        action_spec: Specifications for discrete action fields.
-        network_kwargs: Keyword arguments used to build the network.
-    """
-
-    def _build_output(self):
-        """Initialize the value and advantage heads."""
-
-        def build_head(output_dim):
-            hidden = nn.Linear(self.head_dim, self.head_dim)
-            output = nn.Linear(self.head_dim, output_dim)
-            return nn.Sequential(hidden, nn.ReLU(), output)
-
-        return nn.ModuleDict({"V": build_head(1), "A": build_head(self.discrete_dim)})
-
-    def _forward_head(self, features):
-        """Return Q-values for all actions given the input state."""
-        V = self.output["V"](features)
-        A = self.output["A"](features)
-        return V + A - A.mean(dim=-1, keepdim=True)
-
-
-class CategoricalQNetwork(QCriticNetwork):
-    """
-    A simple categorical Q-network.
+    Predict scalar Q-values or C51 logits with optional dueling heads and noise.
 
     Args:
         input_spec: Observation specification or encoded feature dimension.
@@ -150,14 +129,64 @@ class CategoricalQNetwork(QCriticNetwork):
 
     def __init__(self, input_spec: dict | int, action_spec: dict, network_kwargs: dict):
         network_kwargs = network_kwargs.copy()
-        self.num_atoms = network_kwargs.pop("num_atoms", 51)
+        self.dueling = network_kwargs.pop("dueling", False)
+        self.noisy_net = network_kwargs.pop("noisy_net", False)
+        sigma0 = network_kwargs.pop("sigma0", 0.5)
+
+        self.linear_layer = nn.Linear
+        if self.noisy_net:
+            self.linear_layer = partial(NoisyLinear, sigma0=sigma0)
+            if network_kwargs["layer_type"].upper() == "MLP":
+                network_kwargs["linear_layer"] = self.linear_layer
+
+        self.num_atoms = network_kwargs.pop("num_atoms", 1)
+        self.v_min = network_kwargs.pop("v_min", -100)
+        self.v_max = network_kwargs.pop("v_max", 100)
         super().__init__(input_spec, action_spec, network_kwargs)
 
+        if self.num_atoms > 1:
+            support = torch.linspace(self.v_min, self.v_max, self.num_atoms)
+            self.register_buffer("support", support, persistent=False)
+
+    def reset_noise(self):
+        """Resample noise for all noisy layers."""
+        for layer in self.modules():
+            if isinstance(layer, NoisyLinear):
+                layer.reset_noise()
+
     def _build_output(self):
-        """Initialize the distributional Q-network head."""
-        return nn.Linear(self.head_dim, self.discrete_dim * self.num_atoms)
+        """Initialize a single output or separate value and advantage heads."""
+        output_dim = self.discrete_dim * self.num_atoms
+        if not self.dueling:
+            return self.linear_layer(self.head_dim, output_dim)
+
+        def build_head(width):
+            hidden = self.linear_layer(self.head_dim, self.head_dim)
+            output = self.linear_layer(self.head_dim, width)
+            return nn.Sequential(hidden, nn.ReLU(), output)
+
+        heads = {"V": build_head(self.num_atoms), "A": build_head(output_dim)}
+        return nn.ModuleDict(heads)
 
     def _forward_head(self, features):
-        """Return Q-logits for all actions given the input state."""
-        x = self.output(features)
-        return x.unflatten(-1, (self.discrete_dim, self.num_atoms))
+        """Center advantages across actions independently for each atom."""
+        shape = (self.discrete_dim, self.num_atoms)
+        if self.dueling:
+            V = self.output["V"](features)
+            A = self.output["A"](features)
+
+            V = V.unsqueeze(-2)
+            A = A.unflatten(-1, shape)
+            output = V + A - A.mean(dim=-2, keepdim=True)
+        else:
+            output = self.output(features)
+            output = output.unflatten(-1, shape)
+
+        return output.squeeze(-1)
+
+    def q_values(self, output):
+        """Return the expected value of each joint action."""
+        if self.num_atoms == 1:
+            return output
+        probabilities = output.softmax(dim=-1)
+        return (probabilities * self.support).sum(dim=-1)

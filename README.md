@@ -2,7 +2,7 @@
 
 English | [简体中文](https://github.com/MBer123/omnirl/blob/main/README.zh-CN.md)
 
-OmniRL is a distributed reinforcement learning framework built on Python, Ray, and PyTorch. It provides a common runtime for asynchronous sampling, replay and rollout storage, distributed learning, versioned weight synchronization, evaluation, logging, and checkpoint recovery. The framework includes 13 value-based and actor-critic algorithms for discrete and continuous control.
+OmniRL is a distributed reinforcement learning framework built on Python, Ray, and PyTorch. It provides a common runtime for asynchronous sampling, replay and rollout storage, distributed learning, versioned weight synchronization, evaluation, logging, and checkpoint recovery. The framework includes 9 value-based and actor-critic algorithm modules for discrete and continuous control.
 
 ## Architecture
 
@@ -26,11 +26,7 @@ Every algorithm package exposes the same `Learner`, `Policy`, and `Memory` inter
 
 | Algorithm | Family | Action space |
 | --- | --- | --- |
-| ✅ [Deep Q-Network (DQN)](https://arxiv.org/abs/1312.5602) | Value-based, off-policy | Discrete |
-| ✅ [Double Deep Q-Network (DDQN)](https://arxiv.org/abs/1509.06461) | Value-based, off-policy | Discrete |
-| ✅ [Dueling Double Deep Q-Network (Dueling DQN)](https://arxiv.org/abs/1511.06581) | Value-based, off-policy | Discrete |
-| ✅ [Prioritized Experience Replay Deep Q-Network (PER-DQN)](https://arxiv.org/abs/1511.05952) | Value-based, off-policy | Discrete |
-| ✅ [Categorical 51-Atom Deep Q-Network (C51)](https://arxiv.org/abs/1707.06887) | Distributional value-based, off-policy | Discrete |
+| ✅ [Rainbow DQN](https://arxiv.org/abs/1710.02298) (Double DQN, dueling, PER, n-step returns, C51, NoisyNet) | Value-based, off-policy | Discrete |
 | ✅ [Quantile Regression Deep Q-Network (QR-DQN)](https://arxiv.org/abs/1710.10044) | Distributional value-based, off-policy | Discrete |
 | ✅ [Advantage Actor-Critic (A2C)](https://arxiv.org/abs/1602.01783) | Actor-critic, on-policy | Discrete / Continuous |
 | ✅ [Proximal Policy Optimization (PPO)](https://arxiv.org/abs/1707.06347) | Actor-critic, on-policy | Discrete / Continuous |
@@ -94,7 +90,7 @@ An OmniRL run uses two YAML files:
 - The runner configuration defines the environment, Ray worker counts, device, seed, checkpoints, and logging.
 - The agent configuration defines the algorithm module and its learner, memory, policy, and network parameters.
 
-Parameter templates for all 13 algorithms are in [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms).
+Parameter templates for all 9 algorithms are in [examples/algorithms](https://github.com/MBer123/omnirl/tree/main/examples/algorithms).
 
 The [Gymnasium examples](examples/gymnasium) use PPO. Each directory contains `ppo.yaml`, `train.yaml`, and `test.yaml`.
 

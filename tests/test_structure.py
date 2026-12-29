@@ -19,11 +19,7 @@ ALGORITHMS = {
     "sac": "omnirl.algorithms.off_policy.sac",
     "td3": "omnirl.algorithms.off_policy.td3",
     "tqc": "omnirl.algorithms.off_policy.tqc",
-    "c51_dqn": "omnirl.algorithms.off_policy.c51_dqn",
-    "ddqn": "omnirl.algorithms.off_policy.ddqn",
-    "dqn": "omnirl.algorithms.off_policy.dqn",
-    "dueling_dqn": "omnirl.algorithms.off_policy.dueling_dqn",
-    "per_dqn": "omnirl.algorithms.off_policy.per_dqn",
+    "rainbow": "omnirl.algorithms.off_policy.rainbow",
     "qr_dqn": "omnirl.algorithms.off_policy.qr_dqn",
 }
 

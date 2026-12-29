@@ -7,21 +7,21 @@ import numpy as np
 import torch
 
 from omnirl.algorithms.base import BaseLearner
-from omnirl.algorithms.off_policy import c51_dqn, ddpg, dqn, impala, qr_dqn, sac, tqc
+from omnirl.algorithms.off_policy import ddpg, impala, qr_dqn, rainbow, sac, tqc
 from omnirl.algorithms.on_policy import ppo
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.gymnasium import CollectionLoop
 from omnirl.networks import (
-    CategoricalQNetwork,
     DeterministicActorNetwork,
-    DuelingQNetwork,
     QCriticNetwork,
     QuantileCriticNetwork,
+    RainbowQNetwork,
     StochasticActorNetwork,
     ValueCriticNetwork,
 )
 from omnirl.networks.base import CUDAGraphInference, Encoder, Network
 from omnirl.networks.base.core import CNN, MLP, ImpalaCNN, ResNet
+from omnirl.networks.base.core.mlp import NoisyLinear
 
 
 class NetworkTest(unittest.TestCase):
@@ -139,12 +139,7 @@ class NetworkTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "layer_type"):
             ValueCriticNetwork(obs_spec, {})
 
-        critic_classes = (
-            QCriticNetwork,
-            QuantileCriticNetwork,
-            DuelingQNetwork,
-            CategoricalQNetwork,
-        )
+        critic_classes = (QCriticNetwork, QuantileCriticNetwork, RainbowQNetwork)
         for critic_cls in critic_classes:
             with self.subTest(critic=critic_cls.__name__):
                 with self.assertRaisesRegex(TypeError, "network_kwargs"):
@@ -154,8 +149,11 @@ class NetworkTest(unittest.TestCase):
 
         config = {"layer_type": "MLP"}
         quantiles = QuantileCriticNetwork(obs_spec, self.discrete, config)
-        categorical = CategoricalQNetwork(obs_spec, self.discrete, config)
+        scalar = RainbowQNetwork(obs_spec, self.discrete, config)
+        categorical_config = {**config, "num_atoms": 51}
+        categorical = RainbowQNetwork(obs_spec, self.discrete, categorical_config)
         self.assertEqual(quantiles.num_quantiles, 25)
+        self.assertEqual(scalar.num_atoms, 1)
         self.assertEqual(categorical.num_atoms, 51)
 
     def test_distributional_policy_output_width(self):
@@ -163,13 +161,21 @@ class NetworkTest(unittest.TestCase):
         obs_spec = {"state": {"shape": (6,)}}
         states = {"state": torch.randn(4, 6)}
         config = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
-        cases = ((c51_dqn, "num_atoms", 5), (qr_dqn, "num_quantiles", 7))
-        for agent, name, size in cases:
+        cases = (
+            (rainbow, {**config, "num_atoms": 5}, 5),
+            (qr_dqn, {**config, "num_quantiles": 7}, 7),
+        )
+        for agent, network, size in cases:
             with self.subTest(agent=agent.__name__):
-                options = {name: size}
-                policy = agent.Policy(obs_spec, self.discrete, config, **options)
-                self.assertEqual(policy.q_eval(states).shape, (4, 3, size))
-                self.assertNotIn(name, config)
+                original = network.copy()
+                policy = agent.Policy(obs_spec, self.discrete, network)
+                output = policy.q_eval(states)
+                self.assertEqual(output.shape, (4, 3, size))
+                self.assertEqual(network, original)
+                if agent is qr_dqn:
+                    expected = output.mean(dim=-1).argmax(dim=-1).numpy()
+                    action = policy.choose_action(states)["env_action"]["action"]
+                    np.testing.assert_array_equal(action, expected)
 
     def test_mlp_critic_outputs(self):
         states = {"state": torch.randn(4, 6)}
@@ -245,7 +251,7 @@ class NetworkTest(unittest.TestCase):
         obs_spec = {"state": {"shape": (4,)}}
         network = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
         kwargs = {"device": "gpu", "use_cuda_graph": True}
-        policy = dqn.Policy(obs_spec, self.discrete, network, **kwargs)
+        policy = rainbow.Policy(obs_spec, self.discrete, network, **kwargs)
         states = {"state": np.zeros((2, 4), dtype=np.float32)}
         for parameter in policy.q_eval.parameters():
             parameter.zero_()
@@ -440,7 +446,7 @@ class NetworkTest(unittest.TestCase):
             "conv_layers": ((4, 3, 1, 0),),
             "conv_hidden_dims": (8,),
         }
-        learner_class = dqn.Learner.__ray_metadata__.modified_class
+        learner_class = rainbow.Learner.__ray_metadata__.modified_class
         settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
         with (
             tempfile.TemporaryDirectory() as ckpt_dir,
@@ -448,7 +454,7 @@ class NetworkTest(unittest.TestCase):
         ):
             learner = learner_class(obs_spec, action_spec, network, ckpt_dir=ckpt_dir)
 
-        policy = dqn.Policy(obs_spec, action_spec, network)
+        policy = rainbow.Policy(obs_spec, action_spec, network)
         policy.set_weights(learner.get_weights())
         images = np.arange(256, dtype=np.uint8).reshape(2, *shape)
         states = {"image": images}
@@ -477,7 +483,7 @@ class NetworkTest(unittest.TestCase):
             "attack": {"type": "discrete", "n": 2},
         }
         network = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
-        learner_class = dqn.Learner.__ray_metadata__.modified_class
+        learner_class = rainbow.Learner.__ray_metadata__.modified_class
         settings = {"set_num_threads": Mock(), "set_num_interop_threads": Mock()}
         with (
             tempfile.TemporaryDirectory() as ckpt_dir,
@@ -489,7 +495,7 @@ class NetworkTest(unittest.TestCase):
             learner.q_eval.output.bias.zero_()
             learner.q_eval.output.bias[4] = 1.0
 
-        policy = dqn.Policy(obs_spec, action_spec, network)
+        policy = rainbow.Policy(obs_spec, action_spec, network)
         policy.set_weights(learner.get_weights(), learner.get_version())
         states = {"state": np.zeros((2, 4), dtype=np.float32)}
         actions = policy.choose_action(states)["env_action"]
@@ -733,8 +739,8 @@ class NetworkTest(unittest.TestCase):
             (QCriticNetwork, continuous_args, critic, (3, 1)),
             (QuantileCriticNetwork, continuous_args, critic_quantiles, (3, 1, 5)),
             (QCriticNetwork, discrete_args, lstm, (3, 2)),
-            (DuelingQNetwork, discrete_args, lstm, (3, 2)),
-            (CategoricalQNetwork, discrete_args, categorical, (3, 2, 7)),
+            (RainbowQNetwork, discrete_args, {**lstm, "dueling": True}, (3, 2)),
+            (RainbowQNetwork, discrete_args, categorical, (3, 2, 7)),
             (QuantileCriticNetwork, discrete_args, quantiles, (3, 2, 5)),
         )
         for network_cls, args, config, shape in network_cases:
@@ -812,8 +818,8 @@ class NetworkTest(unittest.TestCase):
 
         network_cases = (
             (QCriticNetwork, {}, (4, 3), (2, 3)),
-            (DuelingQNetwork, {}, (4, 3), (2, 3)),
-            (CategoricalQNetwork, {"num_atoms": 5}, (4, 3, 5), (2, 3, 5)),
+            (RainbowQNetwork, {"dueling": True}, (4, 3), (2, 3)),
+            (RainbowQNetwork, {"num_atoms": 5}, (4, 3, 5), (2, 3, 5)),
             (QuantileCriticNetwork, {"num_quantiles": 7}, (4, 3, 7), (2, 3, 7)),
         )
 
@@ -833,19 +839,108 @@ class NetworkTest(unittest.TestCase):
                 network = network_cls(image_spec, self.discrete, config)
                 self.assertEqual(network({"image": cnn_states}).shape, cnn_shape)
 
-        dueling_network = DuelingQNetwork(state_spec, self.discrete, mlp).double()
         mlp_states = mlp_states.double()
-        features = dueling_network.layers(mlp_states)
-        state_values = dueling_network.output["V"](features)
-        advantages = dueling_network.output["A"](features)
-        q_values = dueling_network({"state": mlp_states})
+        for atoms in (1, 5):
+            config = {**mlp, "dueling": True, "num_atoms": atoms}
+            network = RainbowQNetwork(state_spec, self.discrete, config).double()
+            features = network.layers(mlp_states)
+            state_values = network.output["V"](features)
+            advantages = network.output["A"](features).view(4, 3, atoms)
+            output = network({"state": mlp_states}).view(4, 3, atoms)
+            mean_advantages = advantages.mean(dim=1, keepdim=True)
+            expected = state_values[:, None] + advantages - mean_advantages
+            torch.testing.assert_close(output, expected)
+            torch.testing.assert_close(output.mean(dim=1), state_values)
 
-        mean_advantages = advantages.mean(dim=-1, keepdim=True)
-        expected_q_values = state_values + advantages - mean_advantages
-        mean_q_values = q_values.mean(dim=-1, keepdim=True)
+    def test_rainbow_noisy_layers(self):
+        def count_noisy(module):
+            return sum(isinstance(layer, NoisyLinear) for layer in module.modules())
 
-        self.assertTrue(torch.allclose(q_values, expected_q_values))
-        self.assertTrue(torch.allclose(mean_q_values, state_values))
+        mlp = {"layer_type": "MLP", "mlp_hidden_dims": (16, 8)}
+        image = {"image": {"shape": (8, 8, 3)}}
+        resnet = {"stage_channels": (8,), "blocks_per_stage": (1,)}
+        cases = (
+            (6, {**mlp, "noisy_net": False}, 0, 0),
+            (6, mlp, 2, 1),
+            (6, {**mlp, "dueling": True, "num_atoms": 5}, 2, 4),
+            (6, {"layer_type": "LSTM", "lstm_hidden_dim": 8}, 0, 1),
+            (image, {"layer_type": "CNN"}, 0, 1),
+            (image, {"layer_type": "IMPALA_CNN"}, 0, 1),
+            (image, {"layer_type": "RESNET", **resnet}, 0, 1),
+        )
+        for spec, options, feature_count, head_count in cases:
+            config = {"noisy_net": True, **options}
+            with self.subTest(config=config):
+                network = RainbowQNetwork(spec, self.discrete, config)
+                self.assertEqual(count_noisy(network.layers), feature_count)
+                self.assertEqual(count_noisy(network.output), head_count)
+
+    def test_dqn_epsilon_decay(self):
+        spec = {"state": {"shape": (4,)}}
+        network = {"layer_type": "MLP", "mlp_hidden_dims": (8,)}
+        options = dict(epsilon_end=0.25, decay_steps=2)
+        for agent in (rainbow, qr_dqn):
+            with self.subTest(agent=agent.__name__):
+                policy = agent.Policy(spec, self.discrete, network, **options)
+                weights = policy.q_eval.state_dict()
+                for version, expected in enumerate((1.0, 0.5, 0.25, 0.25)):
+                    policy.set_weights(weights, version)
+                    self.assertEqual(policy.epsilon, expected)
+
+    def test_noisy_policy_separates_warmup_exploration_and_evaluation(self):
+        spec = {"state": {"shape": (4,)}}
+        network = {"layer_type": "MLP", "mlp_hidden_dims": (8,), "noisy_net": True}
+        options = dict(epsilon_end=1.0, decay_steps=0)
+        policy = rainbow.Policy(spec, self.discrete, network, **options)
+        states = {"state": np.ones((2, 4), dtype=np.float32)}
+        predictions = []
+
+        def record(module, inputs, output):
+            predictions.append(output)
+
+        policy.q_eval.register_forward_hook(record)
+        weights = policy.q_eval.state_dict()
+        policy.set_weights(weights, version=0)
+        policy.sample_action(states)
+        self.assertEqual(predictions, [])
+
+        policy.set_weights(weights, version=1)
+        policy.choose_action(states)
+        for _ in range(2):
+            decision = policy.sample_action(states)
+            expected = predictions[-1].argmax(dim=-1).numpy()
+            np.testing.assert_array_equal(decision["action"]["action"], expected)
+
+        evaluator = rainbow.Policy(spec, self.discrete, network, **options)
+        evaluator.q_eval.register_forward_hook(record)
+        evaluator.set_weights(policy.q_eval.state_dict(), version=1)
+        evaluator.choose_action(states)
+
+        first, sample, resampled, last = predictions
+        self.assertFalse(torch.equal(sample, resampled))
+        torch.testing.assert_close(first, last)
+
+    def test_noisy_policy_reset_interval(self):
+        spec = {"state": {"shape": (4,)}}
+        network = {"layer_type": "MLP", "mlp_hidden_dims": (8,), "noisy_net": True}
+        policy = rainbow.Policy(spec, self.discrete, network, noise_reset_interval=3)
+        states = {"state": np.ones((2, 4), dtype=np.float32)}
+        weights = policy.q_eval.state_dict()
+
+        policy.set_weights(weights, version=0)
+        policy.sample_action(states)
+        policy.set_weights(weights, version=1)
+
+        samples = []
+        for _ in range(4):
+            policy.sample_action(states)
+            samples.append(policy.q_eval.output.noise.clone())
+
+        first, second, third, fourth = samples
+        self.assertTrue(first.any())
+        torch.testing.assert_close(first, second)
+        torch.testing.assert_close(first, third)
+        self.assertFalse(torch.equal(first, fourth))
 
     def test_impala_cnn_features_and_gradients(self):
         state_dim = (64, 64, 3)
@@ -926,8 +1021,8 @@ class NetworkTest(unittest.TestCase):
 
         network_cases = (
             (QCriticNetwork, {}, (2, 3)),
-            (DuelingQNetwork, {}, (2, 3)),
-            (CategoricalQNetwork, {"num_atoms": 5}, (2, 3, 5)),
+            (RainbowQNetwork, {"dueling": True}, (2, 3)),
+            (RainbowQNetwork, {"num_atoms": 5}, (2, 3, 5)),
             (QuantileCriticNetwork, {"num_quantiles": 7}, (2, 3, 7)),
         )
         for network_cls, options, expected_shape in network_cases:

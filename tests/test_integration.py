@@ -5,9 +5,10 @@ from unittest.mock import patch
 
 import ray
 
-from omnirl.algorithms.off_policy import dqn, per_dqn
+from omnirl.algorithms.off_policy import rainbow
 from omnirl.algorithms.on_policy import ppo
 from omnirl.envs import gymnasium
+from omnirl.run import load_yaml
 from omnirl.runtime import Runner
 
 
@@ -70,7 +71,7 @@ class IntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as ckpt_dir:
             self.addCleanup(ray.shutdown)
             runner = Runner(
-                dqn,
+                rainbow,
                 gymnasium,
                 agent_config,
                 {"backend": {"id": "CartPole-v1"}},
@@ -114,14 +115,16 @@ class IntegrationTest(unittest.TestCase):
 
         for num_envs, fragment_length in ((1, 1), (4, 3)):
             with self.subTest(num_envs=num_envs, fragment_length=fragment_length):
-                self.run_updates(dqn, agent_config, num_envs, fragment_length)
+                self.run_updates(rainbow, agent_config, num_envs, fragment_length)
 
-        agent_config["memory"].update(replay_ratio=2, n_step=3)
-        train_kwargs = dict(num_envs=2, fragment_length=3, num_buffers=2, max_updates=2)
-        for agent, buffer_type in ((dqn, "uniform"), (per_dqn, "prioritized")):
-            with self.subTest(agent=agent.__name__, num_buffers=2):
-                agent_config["memory"]["buffer_type"] = buffer_type
-                trained_samples = self.run_updates(agent, agent_config, **train_kwargs)
+        agent_config = load_yaml("examples/algorithms/rainbow.yaml")["agent"]
+        memory = agent_config["memory"]
+        memory.update(batch_size=4, warmup_size=4, max_size=32, replay_ratio=2)
+        kwargs = dict(num_envs=2, fragment_length=3, num_buffers=2, max_updates=2)
+        for buffer_type in ("uniform", "prioritized"):
+            with self.subTest(buffer_type=buffer_type, num_buffers=2):
+                memory["buffer_type"] = buffer_type
+                trained_samples = self.run_updates(rainbow, agent_config, **kwargs)
                 self.assertEqual(trained_samples, 8)
 
     def test_ppo_runner_updates(self):

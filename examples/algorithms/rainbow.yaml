@@ -1,7 +1,8 @@
 agent:
-  module: omnirl.algorithms.off_policy.per_dqn
+  module: omnirl.algorithms.off_policy.rainbow
 
   learner:
+    double_q: true
     gamma: 0.99
     tau: 0.005
     lr: 0.0003
@@ -9,7 +10,7 @@ agent:
 
   memory:
     buffer_type: prioritized
-    n_step: 1
+    n_step: 3
     batch_size: 64
     warmup_size: 1000
     max_size: 100000
@@ -22,6 +23,7 @@ agent:
         beta_anneal_steps: 1000000
 
   policy:
+    noise_reset_interval: 1
     epsilon_start: 1
     epsilon_end: 0.01
     decay_steps: 100000
@@ -31,3 +33,9 @@ agent:
   network:
     layer_type: MLP
     mlp_hidden_dims: [64, 64]
+    dueling: true
+    noisy_net: true
+    sigma0: 0.5
+    num_atoms: 51
+    v_min: -100
+    v_max: 100
