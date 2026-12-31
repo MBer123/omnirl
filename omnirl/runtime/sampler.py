@@ -17,6 +17,7 @@ class Sampler:
     Args:
         policy_builder: Callable that builds a policy on the given device.
         collection_builder: Callable that builds the collection loop in this worker.
+        num_envs: Number of environments sharing each policy inference batch.
         collection_fragment_length: Number of steps collected per environment.
         device: Torch device to run the networks on.
         seed: Random seed used to ensure consistent results across runs.
@@ -26,6 +27,7 @@ class Sampler:
         self,
         policy_builder: Callable[..., Any],
         collection_builder: Callable[[], Any],
+        num_envs: int = 1,
         collection_fragment_length: int = 1,
         device: str = "cpu",
         seed: int | None = None,
@@ -41,6 +43,7 @@ class Sampler:
         # Initialize policy and collection loop
         self.policy = policy_builder(device=device)
         self.collection = collection_builder()
+        self.num_envs = num_envs
         self.fragment_length = collection_fragment_length
         self.pending_weights = None
         self.version = -1
@@ -67,35 +70,37 @@ class Sampler:
             self.version = version
         return executor.submit(self._fetch_weights, weight_store, self.version)
 
+    def _request_collection(self, memory):
+        """Request one fragment for all environments in this sampler."""
+        return ray.get(memory.request_collection.remote(self.version, self.num_envs))
+
     def _prepare_collection(self, memory, weight_store):
-        """Check admission first and fetch weights only when the buffer requires it."""
-        if self.version >= 0 and ray.get(memory.can_sample.remote(self.version)):
-            return True
-
+        """Load the required weights and reserve one fragment."""
         observed = self.version
+        required_version = 0 if self.version < 0 else None
         while True:
-            stats = ray.get(memory.stats.remote())
-            required_version = stats["collection_version"]
             if required_version is not None:
-                break
-            observed = ray.get(weight_store.wait_for_update.remote(observed))
+                weights, version = self._fetch_weights(weight_store, self.version)
+                if weights is None or version < required_version:
+                    return False
+                self.policy.set_weights(weights, version)
+                self.version = version
+                observed = version
 
-        if self.version >= 0 and self.version >= required_version:
-            return False
+            decision = self._request_collection(memory)
+            if decision["granted"]:
+                return True
 
-        weights, version = self._fetch_weights(weight_store, self.version)
-        if weights is None or version < required_version:
-            return False
-
-        self.policy.set_weights(weights, version)
-        self.version = version
-        return ray.get(memory.can_sample.remote(self.version))
+            required_version = decision["required_version"]
+            if required_version is None:
+                observed = ray.get(weight_store.wait_for_update.remote(observed))
 
     def rollout(self, memory, weight_store):
         """Continuously collect environment data and send it to the buffer."""
         pending_add = None
-        needs_backpressure = ray.get(memory.needs_backpressure.remote())
-        needs_fresh_weights = ray.get(memory.needs_fresh_weights.remote())
+        capabilities = ray.get(memory.capabilities.remote())
+        needs_backpressure = capabilities["needs_backpressure"]
+        needs_fresh_weights = capabilities["needs_fresh_weights"]
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             while True:
@@ -105,7 +110,7 @@ class Sampler:
                     self.pending_weights = self._sync_weights(weight_store, executor)
                     can_collect = not needs_backpressure
                     if not can_collect:
-                        can_collect = ray.get(memory.can_sample.remote(self.version))
+                        can_collect = self._request_collection(memory)["granted"]
 
                 if not can_collect:
                     time.sleep(0.001)
@@ -113,6 +118,11 @@ class Sampler:
 
                 rollout = self.collection.run(self.policy, self.fragment_length)
                 rollout["version"] = self.version
+
                 if pending_add is not None:
                     ray.get(pending_add)
                 pending_add = memory.add.remote(rollout)
+
+                if needs_fresh_weights:
+                    ray.get(pending_add)
+                    pending_add = None

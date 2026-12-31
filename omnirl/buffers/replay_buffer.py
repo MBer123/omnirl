@@ -165,31 +165,28 @@ class ReplayBuffer(TransitionBuffer):
         budget = self.replay_ratio * (self.collected_size - prefill)
         return self.replayed_size + self.batch_size + extra_credit <= budget
 
-    def needs_backpressure(self):
-        """Enable the sampler's existing admission check only for rate control."""
-        return self.replay_ratio is not None
+    def capabilities(self):
+        """Limit collection and disable update prefetch when using a replay ratio."""
+        return {
+            "needs_backpressure": self.replay_ratio is not None,
+            "supports_prefetch": self.replay_ratio is None,
+            "needs_fresh_weights": False,
+        }
 
-    def can_sample(self, version):
-        """Reserve one rollout's replay credit while collecting the next."""
+    def request_collection(self, version, num_envs):
+        """Allow another fragment when the replay budget permits it."""
         if self.replay_ratio is None:
-            return True
+            return {"granted": True, "required_version": None}
+
         extra_credit = max(self.batch_size, self.last_rollout_size * self.replay_ratio)
-        return not self.ready(extra_credit=extra_credit)
-
-    def supports_prefetch(self):
-        """Rate control uses one in-flight update so credit cannot be overspent."""
-        return self.replay_ratio is None
-
-    def needs_fresh_weights(self):
-        """Replay accepts samples collected with older policy weights."""
-        return False
+        granted = not self.ready(extra_credit=extra_credit)
+        return {"granted": granted, "required_version": None}
 
     def stats(self):
         """Return statistics describing the current state of the replay buffer."""
         return {
             "available_data": self.available_size,
             "collected_data": self.collected_size,
-            "collection_version": None,
         }
 
 

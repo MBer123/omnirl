@@ -22,6 +22,7 @@ class IntegrationTest(unittest.TestCase):
         num_buffers=1,
         max_updates=1,
         num_learners=None,
+        num_samplers=None,
     ):
         with tempfile.TemporaryDirectory() as ckpt_dir:
             runner_kwargs = {
@@ -31,7 +32,7 @@ class IntegrationTest(unittest.TestCase):
                 "env_config": {"backend": {"id": "CartPole-v1"}},
                 "ckpt_dir": ckpt_dir,
                 "num_learners": num_buffers if num_learners is None else num_learners,
-                "num_samplers": num_buffers,
+                "num_samplers": num_buffers if num_samplers is None else num_samplers,
                 "num_buffers": num_buffers,
                 "num_envs_per_sampler": num_envs,
                 "collection_fragment_length": fragment_length,
@@ -139,6 +140,11 @@ class IntegrationTest(unittest.TestCase):
         rollout_kwargs = {"num_envs": 4, "fragment_length": 3}
         trained_samples = self.run_updates(ppo, agent_config, **rollout_kwargs)
         self.assertEqual(trained_samples, 6)
+
+        agent_config["memory"]["batch_size"] = 60
+        shared_kwargs = dict(rollout_kwargs, num_samplers=3, max_updates=3)
+        trained_samples = self.run_updates(ppo, agent_config, **shared_kwargs)
+        self.assertEqual(trained_samples, 180)
 
         cases = ((2, 2, 6), (1, 2, 6), (2, 3, 9), (3, 2, 12))
         for num_learners, num_buffers, batch_size in cases:

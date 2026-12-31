@@ -12,6 +12,7 @@ from omnirl.algorithms.off_policy import ddpg, sac, tqc
 from omnirl.buffers.replay_buffer import PrioritizedReplayBuffer, ReplayBuffer
 from omnirl.buffers.rollout_buffer import RolloutBuffer
 from omnirl.envs.base.collection import GymnasiumCollectionLoop
+from omnirl.utils import tree_map
 
 OBS_SPEC = {"state": {"shape": (1,), "dtype": np.float32}}
 DISCRETE_SPEC = {"action": {"type": "discrete", "shape": (), "dtype": np.int64, "n": 2}}
@@ -119,7 +120,9 @@ class RolloutBufferTest(unittest.TestCase):
                     stored = stored["memory"]
                 np.testing.assert_array_equal(stored, values, strict=True)
 
-    def test_collection_version_across_rounds(self):
+    def test_collection_requests_across_rounds(self):
+        granted = {"granted": True, "required_version": None}
+        waiting = {"granted": False, "required_version": None}
         for track_version in (True, False):
             with self.subTest(track_version=track_version):
                 memory = RolloutBuffer(
@@ -128,23 +131,53 @@ class RolloutBufferTest(unittest.TestCase):
                     batch_size=1,
                     track_version=track_version,
                 )
-                self.assertEqual(memory.needs_fresh_weights(), track_version)
-                memory.on_learn([{"version": 7}])
-                version = 7 if track_version else None
-                self.assertEqual(memory.stats()["collection_version"], version)
-                self.assertTrue(memory.can_sample(7))
+                expected = {
+                    "needs_backpressure": True,
+                    "supports_prefetch": False,
+                    "needs_fresh_weights": track_version,
+                }
+                self.assertEqual(memory.capabilities(), expected)
+                for count, version in enumerate((7, 8), start=1):
+                    memory.on_learn([{"version": version}])
+                    stale = {"granted": False, "required_version": version}
+                    decision = memory.request_collection(version - 1, 1)
+                    self.assertEqual(decision, stale if track_version else granted)
+                    self.assertEqual(memory.request_collection(version, 1), granted)
 
-                rollout = make_rollout(0, 1)
-                rollout.update(version=7, dones=rollout["terminals"])
-                memory.add(rollout)
-                self.assertIsNone(memory.stats()["collection_version"])
-                self.assertFalse(memory.can_sample(7))
+                    rollout = make_rollout(0, 1)
+                    rollout.update(version=version, dones=rollout["terminals"])
+                    memory.add(rollout)
+                    self.assertEqual(memory.request_collection(version, 1), waiting)
+                    expected_stats = {"available_data": 1, "collected_data": count}
+                    self.assertEqual(memory.stats(), expected_stats)
 
-                memory.on_learn([{"version": 8}])
-                version = 8 if track_version else None
-                self.assertEqual(memory.stats()["collection_version"], version)
-                self.assertEqual(memory.can_sample(7), not track_version)
-                self.assertTrue(memory.can_sample(8))
+    def test_reservations_include_inflight_fragments_and_partial_tail(self):
+        def fragment(start):
+            rollout = make_rollout(start, 2)
+            rollout = tree_map(lambda values: values.swapaxes(0, 1), rollout)
+            rollout.update(version=96, dones=rollout["terminals"])
+            return rollout
+
+        memory = RolloutBuffer(OBS_SPEC, CONTINUOUS_SPEC, batch_size=5)
+        waiting = {"granted": False, "required_version": None}
+        stale = {"granted": False, "required_version": 96}
+        self.assertTrue(memory.request_collection(96, 2)["granted"])
+        self.assertEqual(memory.request_collection(95, 2), stale)
+        self.assertEqual(memory.request_collection(97, 2), waiting)
+        self.assertTrue(memory.request_collection(96, 2)["granted"])
+
+        # The fast sampler finishes twice before the first fragment arrives.
+        memory.add(fragment(2))
+        self.assertTrue(memory.request_collection(96, 2)["granted"])
+        self.assertEqual(memory.request_collection(96, 2), waiting)
+        self.assertEqual(memory.request_collection(95, 2), waiting)
+        memory.add(fragment(4))
+        self.assertFalse(memory.ready())
+        self.assertEqual(memory.stats()["available_data"], 4)
+        memory.add(fragment(0))
+        self.assertTrue(memory.ready())
+        rewards = memory.get_batch(0, 1)["rewards"]
+        np.testing.assert_array_equal(rewards[:, 0], [2, 3, 4, 5, 0])
 
 
 class ReplayBufferTest(unittest.TestCase):
@@ -299,11 +332,16 @@ class ReplayBufferTest(unittest.TestCase):
                 "max_size": 7,
             }
             memory = buffer_class(**memory_kwargs)
-            self.assertFalse(memory.needs_backpressure())
-            self.assertTrue(memory.supports_prefetch())
+            expected = {
+                "needs_backpressure": False,
+                "supports_prefetch": True,
+                "needs_fresh_weights": False,
+            }
+            self.assertEqual(memory.capabilities(), expected)
             memory.add(make_rollout(0, 5))
             self.assertTrue(memory.ready())
-            self.assertTrue(memory.can_sample(0))
+            granted = {"granted": True, "required_version": None}
+            self.assertEqual(memory.request_collection(0, 1), granted)
 
     def test_replay_ratio_prefill_and_exact_update_count(self):
         memory_kwargs = {
@@ -317,17 +355,17 @@ class ReplayBufferTest(unittest.TestCase):
         memory = ReplayBuffer(**memory_kwargs)
         memory.add(make_rollout(0, 1024))
         self.assertFalse(memory.ready())
-        self.assertTrue(memory.can_sample(0))
+        self.assertTrue(memory.request_collection(0, 1)["granted"])
         memory.add(make_rollout(1024, 64))
         for _ in range(8):
             self.assertTrue(memory.ready())
-            self.assertTrue(memory.can_sample(0))
+            self.assertTrue(memory.request_collection(0, 1)["granted"])
             batch = memory.get_batch(0, 1)
             self.assertEqual(len(batch["rewards"]), 256)
             memory.on_learn([{}])
         self.assertFalse(memory.ready())
         self.assertIsNone(memory.get_batch(0, 1))
-        self.assertTrue(memory.can_sample(0))
+        self.assertTrue(memory.request_collection(0, 1)["granted"])
 
     def test_replay_ratio_allows_collection_during_learning(self):
         cases = ((0.25, 128, 1), (2, 16, 1), (32, 1, 1), (32, 8, 8))
@@ -346,19 +384,22 @@ class ReplayBufferTest(unittest.TestCase):
                     memory = buffer_class(**memory_kwargs)
                     memory.add(make_rollout(0, 64))
                     self.assertFalse(memory.ready())
-                    self.assertTrue(memory.can_sample(0))
+                    self.assertTrue(memory.request_collection(0, 1)["granted"])
                     memory.add(make_rollout(64, fragment))
 
                     for update in range(2 * updates_per_fragment):
                         self.assertTrue(memory.ready())
                         can_collect = update == 0 or update >= updates_per_fragment
-                        self.assertEqual(memory.can_sample(0), can_collect)
+                        decision = memory.request_collection(0, 1)
+                        self.assertEqual(decision["granted"], can_collect)
+                        self.assertIsNone(decision["required_version"])
                         batches = [memory.get_batch(rank, 2) for rank in range(2)]
                         if update == 0:
                             # The next fragment arrives before training completes.
                             memory.add(make_rollout(64 + fragment, fragment))
                             self.assertEqual(memory.replayed_size, 0)
-                            self.assertFalse(memory.can_sample(0))
+                            decision = memory.request_collection(0, 1)
+                            self.assertFalse(decision["granted"])
 
                         train_infos = []
                         for batch in batches:
@@ -373,7 +414,7 @@ class ReplayBufferTest(unittest.TestCase):
 
                     self.assertFalse(memory.ready())
                     self.assertIsNone(memory.get_batch(0, 2))
-                    self.assertTrue(memory.can_sample(0))
+                    self.assertTrue(memory.request_collection(0, 1)["granted"])
 
     def test_replay_ratio_progress_with_fragments_and_multiple_ranks(self):
         for buffer_class in (ReplayBuffer, PrioritizedReplayBuffer):
@@ -396,11 +437,14 @@ class ReplayBufferTest(unittest.TestCase):
                                 "replay_ratio": ratio,
                             }
                             memory = buffer_class(**memory_kwargs)
-                            self.assertTrue(memory.needs_backpressure())
-                            self.assertFalse(memory.supports_prefetch())
+                            capabilities = memory.capabilities()
+                            self.assertTrue(capabilities["needs_backpressure"])
+                            self.assertFalse(capabilities["supports_prefetch"])
+                            self.assertFalse(capabilities["needs_fresh_weights"])
                             message = "sampling and training stopped making progress"
                             for _ in range(200):
-                                self.assertTrue(memory.can_sample(0))
+                                decision = memory.request_collection(0, 1)
+                                self.assertTrue(decision["granted"])
                                 # Four samplers can receive permission before any add.
                                 for _ in range(4):
                                     start = memory.collected_size
@@ -475,11 +519,7 @@ class ReplayBufferTest(unittest.TestCase):
                 np.testing.assert_array_equal(memory.terminal_memory, expected % 2 == 0)
                 hidden_states = memory.extra_data_memory["hidden_state"][:, 0]
                 np.testing.assert_array_equal(hidden_states, expected * 2)
-                expected_stats = {
-                    "available_data": 5,
-                    "collected_data": 15,
-                    "collection_version": None,
-                }
+                expected_stats = {"available_data": 5, "collected_data": 15}
                 self.assertEqual(memory.stats(), expected_stats)
                 if isinstance(memory, PrioritizedReplayBuffer):
                     np.testing.assert_allclose(memory.priority_memory, 5 + 1e-6)

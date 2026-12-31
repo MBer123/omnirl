@@ -143,7 +143,7 @@ class Runner:
             memory = buffer_cls.options(**options)
             self.memories.append(memory.remote(**env_spec, **memory_kwargs))
         memory = self.memories[0]
-        prefetch_ref = memory.supports_prefetch.remote()
+        capabilities_ref = memory.capabilities.remote()
 
         # Initialize learner
         self.learners = []
@@ -197,6 +197,7 @@ class Runner:
             sampler = Sampler.options(**options).remote(
                 policy_builder=policy_builder,
                 collection_builder=collection_builder,
+                num_envs=num_envs_per_sampler,
                 collection_fragment_length=collection_fragment_length,
                 device=device,
                 seed=seed,
@@ -227,9 +228,10 @@ class Runner:
 
         # Initialize training configuration
         self.max_updates = max_updates
-        supports_prefetch = ray.get(prefetch_ref)
+        capabilities = ray.get(capabilities_ref)
+        supports_prefetch = capabilities["supports_prefetch"]
         self.prefetch_depth = max(1, prefetch_depth) if supports_prefetch else 1
-        if weight_publish_interval > 1 and ray.get(memory.needs_fresh_weights.remote()):
+        if weight_publish_interval > 1 and capabilities["needs_fresh_weights"]:
             weight_publish_interval = 1
         self.weight_publish_interval = weight_publish_interval
         self.save_interval = save_interval

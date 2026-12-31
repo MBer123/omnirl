@@ -1,17 +1,8 @@
 from abc import ABC, abstractmethod
-from typing import TypedDict
 
 import numpy as np
 
 from omnirl.utils import tree_map
-
-
-class BufferStats(TypedDict):
-    """Collection counters and the next required policy version."""
-
-    available_data: int
-    collected_data: int
-    collection_version: int | None
 
 
 class BaseBuffer(ABC):
@@ -38,28 +29,18 @@ class BaseBuffer(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def needs_backpressure(self) -> bool:
-        """Return whether collectors must wait for permission to collect."""
+    def capabilities(self) -> dict:
+        """Return the buffer's collection and prefetch requirements."""
         raise NotImplementedError
 
     @abstractmethod
-    def can_sample(self, version: int) -> bool:
-        """Return whether a collector with this policy version may collect."""
+    def request_collection(self, version: int, num_envs: int) -> dict:
+        """Request one fragment with the sampler's current policy version."""
         raise NotImplementedError
 
     @abstractmethod
-    def supports_prefetch(self) -> bool:
-        """Return whether batches can be fetched before an update finishes."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def needs_fresh_weights(self) -> bool:
-        """Return whether collection requires new weights after every update."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def stats(self) -> BufferStats:
-        """Return available_data, collected_data, and collection_version."""
+    def stats(self) -> dict:
+        """Return available_data and collected_data."""
         raise NotImplementedError
 
 

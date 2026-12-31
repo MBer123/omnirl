@@ -31,6 +31,7 @@ class RolloutBuffer(TransitionBuffer):
 
         self.collected_chunks = 0
         self.available_chunks = 0
+        self.reserved_chunks = 0
 
         self.version = -1
 
@@ -84,33 +85,42 @@ class RolloutBuffer(TransitionBuffer):
         """Update internal state after the learner finishes one training step."""
         self.available_chunks = 0
         if self.track_version:
+            self.reserved_chunks = 0
             self.version = train_infos[0]["version"]
 
     def ready(self):
         """Return True if the buffer has enough samples to start training."""
         return self.available_chunks == self.max_chunks
 
-    def needs_backpressure(self):
-        """Return True because collection must wait for capacity and policy versions."""
-        return True
+    def capabilities(self):
+        """Require fresh weights only for version-tracked rollouts."""
+        return {
+            "needs_backpressure": True,
+            "supports_prefetch": False,
+            "needs_fresh_weights": self.track_version,
+        }
 
-    def can_sample(self, version):
-        """Allow another fragment when space and the policy version permit it."""
-        return not self.ready() and (not self.track_version or version >= self.version)
+    def request_collection(self, version, num_envs):
+        """Reserve one fragment for the current version or wait for capacity."""
+        if not self.track_version:
+            return {"granted": not self.ready(), "required_version": None}
 
-    def supports_prefetch(self):
-        """Return False because batches must be collected after the last update."""
-        return False
+        start = self.reserved_chunks
+        if start == self.max_chunks:
+            return {"granted": False, "required_version": None}
 
-    def needs_fresh_weights(self):
-        """Version-tracked rollouts require the latest learner weights."""
-        return self.track_version
+        if self.version < 0:
+            self.version = version
+        if version != self.version:
+            required_version = self.version if version < self.version else None
+            return {"granted": False, "required_version": required_version}
+
+        self.reserved_chunks = min(start + num_envs, self.max_chunks)
+        return {"granted": True, "required_version": None}
 
     def stats(self):
         """Return statistics describing the current state of the rollout buffer."""
-        version = self.version if self.track_version and not self.ready() else None
         return {
             "available_data": self.available_chunks * self.unroll_length,
             "collected_data": self.collected_chunks * self.unroll_length,
-            "collection_version": version,
         }

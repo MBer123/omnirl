@@ -360,6 +360,11 @@ class StructureTest(unittest.TestCase):
             "buffer_type": "prioritized",
             "options": {"uniform": {"max_size": 32}, "prioritized": {"alpha": 0.7}},
         }
+        capabilities = {
+            "needs_backpressure": False,
+            "supports_prefetch": True,
+            "needs_fresh_weights": False,
+        }
         for available_gpus, device, sampler, evaluator, expected in cases:
             with self.subTest(available_gpus=available_gpus, device=device):
                 runner_patch = patch.multiple("omnirl.runtime.runner", **runner_patches)
@@ -371,7 +376,7 @@ class StructureTest(unittest.TestCase):
                     resource_mocks["ray"].available_resources.return_value = resources
                     group = resource_mocks["placement_group"].return_value
                     group.wait.return_value = True
-                    mocks["ray"].get.return_value = 0
+                    mocks["ray"].get.side_effect = [0, capabilities]
                     memory = Mock()
                     agent = Mock(Memory={"uniform": Mock(), "prioritized": memory})
                     environment = Mock()
@@ -396,6 +401,7 @@ class StructureTest(unittest.TestCase):
                         "num_learners": 2,
                         "num_samplers": 5,
                         "num_evaluators": 3,
+                        "num_envs_per_sampler": 3,
                         "num_envs_per_evaluator": 4,
                         "evaluator_seed": 7,
                         "learner_device": device,
@@ -424,8 +430,10 @@ class StructureTest(unittest.TestCase):
                     collection_loop = environment.CollectionLoop
                     collection_loop.assert_not_called()
                     for call in create_sampler.call_args_list:
+                        self.assertEqual(call.kwargs["num_envs"], 3)
                         call.kwargs["collection_builder"]()
                         kwargs = collection_loop.call_args.kwargs
+                        self.assertEqual(kwargs["num_envs"], 3)
                         self.assertTrue(kwargs["random_start"])
                         self.assertNotIn("num_levels", kwargs)
                         self.assertIs(kwargs["env_builder"], env_builder)
